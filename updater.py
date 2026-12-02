@@ -19,11 +19,6 @@ checked before anything is replaced. The replace itself is update_swap.py's batc
 script, which also puts the old version back if the new one never reports a healthy
 start (see on_startup_complete() below).
 
-`version.txt` is NOT used any more and is kept at 1.0.0 in the repository on purpose:
-the old single-exe versions (<= 2.5.x) still read it, and must never be offered a
-folder-install release (an exe alone would not start). They move to this version by
-running the installer once.
-
 Release workflow: tools/make_release_assets.py builds the assets and update.json; bump
 CURRENT_VERSION here and in installer.iss first; publish the assets, then update.json.
 """

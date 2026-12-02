@@ -17,7 +17,6 @@ Run AFTER PyInstaller built dist\\Zoom_Ai_latest\\ and BEFORE compiling the inst
 Publish order (see the release checklist in build_release.bat): create the GitHub release
 v<ver> with the two assets FIRST, verify the downloads, and only then commit update.json
 to the repository root - the moment it lands on main, running apps are offered the update.
-version.txt is NOT touched (it stays 1.0.0 for the old single-exe versions).
 
     python tools/make_release_assets.py --notes "What changed, one line per item"
 """

@@ -72,7 +72,7 @@ if errorlevel 1 (
 echo.
 echo Done. Installer is in Output\, update files are in dist\release\.
 echo.
-echo Release checklist (version.txt is NOT touched - it stays 1.0.0):
+echo Release checklist:
 echo   1. If Step 2 printed a "gh release create chromium-..." command for a NEW
 echo      Chromium revision, run it once (skip if that release already exists).
 echo   2. Create the GitHub release v^<version^> with the two assets from dist\release\
