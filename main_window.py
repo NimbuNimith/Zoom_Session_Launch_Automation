@@ -747,6 +747,11 @@ class MainWindow(QMainWindow):
         self._summary_timer.timeout.connect(self._post_chat_summary)
         self._summary_timer.start()
         self._update_chat_button()
+        # Moderator call-out watch (chat_watch.py): the engine reads every live session's chat and calls back here.
+        self._callout_alert = None
+        self._callout_pool = None
+        self.engine.chat_watch_enabled = str(get_settings().value("chatwatch/enabled", "true")).lower() not in ("false", "0")
+        self.engine.on_callout = self._on_callout
         for sig in (self.table_model.dataChanged, self.table_model.rowsInserted, self.table_model.modelReset):
             sig.connect(lambda *a: self.notifier.on_model_changed(self.table_model.all_models()))
         self._build_shortcuts()
@@ -1031,6 +1036,14 @@ class MainWindow(QMainWindow):
         self.btn_chat.clicked.connect(self._on_toggle_chat_feed)
         lay.addWidget(self.btn_chat)
 
+        self.btn_aware = QPushButton("\U0001F4E3")
+        self.btn_aware.setObjectName("ChatBtn")
+        self.btn_aware.setCursor(Qt.PointingHandCursor)
+        self.btn_aware.setFixedSize(30, 30)
+        self.btn_aware.setToolTip("Call-out alerts: get told when someone says “moderator” or tags this account in a session's chat")
+        self.btn_aware.clicked.connect(self._on_open_awareness)
+        lay.addWidget(self.btn_aware)
+
         self.btn_bell = QPushButton()
         self.btn_bell.setObjectName("BellBtn")
         self.btn_bell.setCursor(Qt.PointingHandCursor)
@@ -1165,6 +1178,66 @@ class MainWindow(QMainWindow):
         self.chat_feed.set_enabled(not self.chat_feed.enabled)
         self._update_chat_button()
         self.log_event("Chat updates " + ("resumed." if self.chat_feed.enabled else "paused on this PC."), "info")
+
+    # ── Moderator call-outs (chat_watch.py / awareness_ui.py) ────────
+    def _on_open_awareness(self):
+        from awareness_ui import AwarenessDialog
+
+        def watch_changed(on: bool):
+            self.engine.set_chat_watch(on)
+        dlg = AwarenessDialog(self, get_settings(), self.engine.chat_watch_enabled, self._chat_moderator_name(), watch_changed)
+        dlg.exec()
+        from chat_feed import get_personal_webhook, mask_webhook
+        url = get_personal_webhook(get_settings())
+        self.log_event("Call-out alerts: also sent to your personal room (" + mask_webhook(url) + ")." if url
+                       else "Call-out alerts: no personal room linked (the shared room still gets them).", "info")
+
+    def _on_callout(self, m, sender: str, text: str, reason: str):
+        """The engine found a chat message calling the moderator out (runs on the UI thread, from the engine's
+        loop). Four things happen: the Event Log line, the always-on-top pop-up (+ tray balloon + beep), and a
+        post to the shared Google Chat room and to the moderator's personal room."""
+        from chat_feed import session_label
+        from chat_watch import format_alert, format_chat_line
+        label = session_label(m)
+        alert = format_alert(label, sender, text, reason)
+        self.log_event("📣 Call-out: " + alert, "info")      # "info" on purpose: warn lines are also posted to the room by the feed
+        try:
+            if self._callout_alert is None:
+                from awareness_ui import CalloutAlertWindow
+                self._callout_alert = CalloutAlertWindow(self, _app_icon())
+            self._callout_alert.add_alert(alert)
+            self.notifier.show_now("Moderator call-out", alert[:230])
+            QApplication.beep()
+        except Exception as e:
+            self.log_event(f"Call-out pop-up failed: {type(e).__name__}", "warn")
+        self._send_callout_to_chat(format_chat_line(label, sender, text, reason))
+
+    def _send_callout_to_chat(self, line: str):
+        """Shared room (unless this PC's chat updates are paused) + the moderator's personal room, from one
+        helper thread so the UI never waits and Chat's ~1 message/second limit is respected."""
+        from chat_feed import get_personal_webhook, post_now, sanitize_callout, mask_webhook
+        feed = self.chat_feed
+        targets = []
+        if feed.active:
+            targets.append(("the shared room", feed.url, True))
+        personal = get_personal_webhook(get_settings())
+        if personal:
+            targets.append(("your personal room", personal, False))
+        if not targets:
+            return
+        body = sanitize_callout(line)
+        if self._callout_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._callout_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="callout-chat")
+
+        def work():
+            for name, url, shared in targets:
+                text = (f"{feed.prefix()}\n{body}") if shared else body
+                ok, problem = post_now(url, text, thread_key=feed.thread_key() if shared else "")
+                if not ok:
+                    feed.report(f"Call-out alerts: couldn't post to {name} ({problem}).")
+                _time.sleep(1.1)
+        self._callout_pool.submit(work)
 
     def _post_chat_summary(self):
         """Every 10 minutes while sessions are loaded: how many are live / failed / closed."""
