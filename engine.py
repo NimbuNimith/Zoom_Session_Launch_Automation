@@ -37,6 +37,7 @@ from browser_setup import required_revision, browser_exe_path, remove_other_revi
 from zoom_start import valid_start_url, redact_secrets
 from network_watch import NetworkWatch, probe_once, CHECK_EVERY as NETWORK_CHECK_EVERY
 from prism_status_push import push_prism_live_status_async
+from chat_watch import ChatWatchState, PAGE_READ_JS, match_callout, clean_name
 
 MAX_SESSIONS_PER_ACCOUNT = 2
 
@@ -102,6 +103,19 @@ AUTO_POLL_END_MINUTES = 15               # auto-launch poll(s) N minutes before 
 # full row-by-row scrape every Nth tick — every other tick just
 # refreshes the cheap participant COUNT (a single inner_text() call).
 PARTICIPANT_FULL_SCAN_EVERY = 5          # every 5th tick (~60s at the current 12s interval)
+
+# Moderator call-out watch (chat_watch.py): every live session's chat panel is read this often.
+CHAT_WATCH_INTERVAL = 5                  # seconds between reads of one session's chat (all live sessions at once)
+CHAT_LOCK_WAIT_SECONDS = 4               # a read skips its turn rather than queue behind a poll launch / participant scan
+CHAT_READ_TIMEOUT_SECONDS = 8
+CHAT_OPEN_COOLDOWN_SECONDS = 8           # the Chat button is a TOGGLE: never click it again sooner than this ...
+CHAT_OPEN_MAX_CLICKS = 4                 # ... after this many clicks in a row that never produced a recognisable panel, ...
+CHAT_OPEN_SLOW_COOLDOWN_SECONDS = 120    # ... only try this often (the panel may simply be unrecognisable; don't flap it)
+CHAT_PROBE_AFTER_READS = 3               # reads in a row without a recognised chat before the page outline is saved
+_CHAT_BTN_SEL = (
+    "button[aria-label*='chat' i], [role='button'][aria-label*='chat' i], "
+    "button:has-text('Chat'), [class*='footer'] [class*='chat' i]"
+)
 
 _PARTICIPANTS_BTN_SEL = (
     "button:has-text('Participants'), "
@@ -394,6 +408,9 @@ class Engine:
         self.active_accounts: dict[str, set[str]] = {}
         self.guest_pages: list = []
         self._participant_scan_ticks: dict[str, int] = {}   # url -> tick count, see PARTICIPANT_FULL_SCAN_EVERY
+        self.chat_watch_enabled = True                       # moderator call-out watch (chat_watch.py), set by MainWindow
+        self.on_callout = None                               # callable(model, sender, text, reason); set by MainWindow
+        self._chat_state: dict[str, ChatWatchState] = {}     # join_url -> what was already seen in that session's chat
         self.participant_scraping_enabled = True            # user-facing perf toggle, see set_participant_scraping()
         self._page_locks: dict[str, asyncio.Lock] = {}       # url -> lock, see _page_lock_for()
         self.browser_ready = False
@@ -486,6 +503,7 @@ class Engine:
         self._tasks.append(asyncio.create_task(self._fast_live_loop()))
         self._tasks.append(asyncio.create_task(self._status_text_loop()))
         self._tasks.append(asyncio.create_task(self._participant_scan_loop()))
+        self._tasks.append(asyncio.create_task(self._chat_watch_loop()))
         self._tasks.append(asyncio.create_task(self._network_watch_loop()))
 
     async def _network_watch_loop(self):
@@ -1956,6 +1974,104 @@ class Engine:
         except Exception as e:
             self.log(f"Participant scan error [{m.session_name}]: {e}", "err")
 
+    # ── Moderator call-out watch (chat_watch.py) ─────────────────────
+    def set_chat_watch(self, enabled: bool):
+        self.chat_watch_enabled = bool(enabled)
+        self.log(f"Moderator call-out watch {'on' if enabled else 'off'}.", "info")
+
+    async def _chat_watch_loop(self):
+        """Every CHAT_WATCH_INTERVAL seconds read the chat of every LIVE session (all at once) and raise a
+        call-out for any new message that says "moderator" or tags the launch account. Never raises."""
+        while True:
+            await asyncio.sleep(CHAT_WATCH_INTERVAL)
+            try:
+                if not self.browser_ready:
+                    continue
+                live = [m for m in self.model.all_models()
+                        if "LIVE" in m.status and m.page and not m.page.is_closed()]
+                for url in [u for u in self._chat_state if u not in {m.join_url for m in live}]:
+                    self._chat_state.pop(url, None)      # a session that ended / was relaunched starts from a fresh baseline
+                if not live or not self.chat_watch_enabled:
+                    continue
+                await asyncio.gather(*[self._scan_one_chat(m) for m in live], return_exceptions=True)
+            except Exception:
+                pass
+
+    async def _scan_one_chat(self, m: SessionModel):
+        page = m.page
+        if not page or page.is_closed():
+            return
+        st = self._chat_state.setdefault(m.join_url, ChatWatchState())
+        lock = self._page_lock_for(m.join_url)
+        try:
+            await asyncio.wait_for(lock.acquire(), CHAT_LOCK_WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            return                                  # busy (poll launch / participant scan): the next tick will do
+        try:
+            ctx = await _find_meeting_context(page)
+            want_probe = (not st.probe_written) and st.unrecognised_reads >= CHAT_PROBE_AFTER_READS
+            data = await _read_chat(ctx, want_probe)
+            if data is not None and data.get("panel"):
+                st.open_clicks = 0                  # recognised: any earlier failed clicks no longer count
+            elif data is not None:
+                # Not open (or not recognisable). The participant scan may have switched the side panel away, so
+                # reopen it - quickly at first, then rarely if it never becomes recognisable.
+                now = asyncio.get_event_loop().time()
+                wait = (CHAT_OPEN_COOLDOWN_SECONDS if st.open_clicks < CHAT_OPEN_MAX_CLICKS
+                        else CHAT_OPEN_SLOW_COOLDOWN_SECONDS)
+                if now - st.last_open_click >= wait:
+                    st.open_clicks += 1
+                    st.last_open_click = now
+                    if await _open_chat_panel(ctx):
+                        data = await _read_chat(ctx, want_probe)
+        except Exception as e:
+            self.log(f"Chat watch error [{m.session_name}]: {type(e).__name__}", "warn")
+            return
+        finally:
+            lock.release()
+        if data is None:
+            return
+
+        for name in data.get("me") or []:
+            if name and name not in st.me_names:
+                st.me_names.append(name)
+
+        stats = data.get("stats") or {}
+        if data.get("panel") and stats.get("layer") == "classes" and stats.get("found", 0) >= 0:
+            st.unrecognised_reads = 0
+        else:
+            st.unrecognised_reads += 1
+        if data.get("panel") and not st.opened_logged:
+            st.opened_logged = True
+            self.log(f"Call-out watch is reading the chat of '{m.session_name}'"
+                     + (" (basic text mode)." if stats.get("layer") == "panel-lines" else "."), "info")
+        if st.unrecognised_reads >= CHAT_PROBE_AFTER_READS and not st.probe_written:
+            st.probe_written = True
+            path = _write_chat_probe(m.session_name, data.get("outline") or "(no outline)", stats)
+            if not st.unrecognised_logged:
+                st.unrecognised_logged = True
+                what = ("its chat panel could not be found" if not data.get("panel")
+                        else "its chat messages are not in the layout the reader expects (or the chat is still empty)")
+                self.log(f"Call-out watch [{m.session_name}]: {what}. "
+                         + (f"Page outline saved (no message text): {path}" if path else ""), "warn")
+
+        if not data.get("panel"):
+            return
+        for sender, text in st.new_messages(data.get("messages") or []):
+            reason = match_callout(text, sender, st.me_names)
+            if not reason:
+                continue
+            if not st.allow_alert():
+                continue
+            try:
+                if self.on_callout:
+                    self.on_callout(m, sender, text, reason)
+            except Exception as e:
+                self.log(f"Call-out alert failed [{m.session_name}]: {type(e).__name__}", "warn")
+        n = st.take_suppressed()
+        if n:
+            self.log(f"Call-out watch [{m.session_name}]: {n} more call-out(s) in the last minute were not shown separately.", "info")
+
 
 def _now_hhmmss():
     from datetime import datetime
@@ -2057,6 +2173,47 @@ async def get_zoom_participant_info(page, scan_names: bool = True):
             except Exception: pass
     except Exception: pass
     return (host_name, cohost_names, participant_count)
+
+
+# ── Moderator call-out watch: page helpers (see chat_watch.py) ───────────
+async def _read_chat(ctx, probe: bool = False):
+    """One read of the chat panel inside the meeting page (chat_watch.PAGE_READ_JS), or None when the page
+    can't be read right now."""
+    try:
+        return await asyncio.wait_for(ctx.evaluate(PAGE_READ_JS, probe), CHAT_READ_TIMEOUT_SECONDS)
+    except Exception:
+        return None
+
+
+async def _open_chat_panel(ctx) -> bool:
+    """Click the toolbar's Chat button once and give the panel a moment to appear. The button is a toggle, so
+    the caller limits how often and how many times this runs (CHAT_OPEN_COOLDOWN_SECONDS / CHAT_OPEN_MAX_CLICKS).
+    Returns True if a click was made."""
+    try:
+        btn = ctx.locator(_CHAT_BTN_SEL).filter(visible=True)
+        if await btn.count() == 0:
+            return False
+        await _hover_click(ctx, btn.first)
+        await asyncio.sleep(1.0)
+        return True
+    except Exception:
+        return False
+
+
+def _write_chat_probe(session_name: str, outline: str, stats: dict) -> str:
+    """Save what the chat panel's structure looks like (class names and text LENGTHS only - never message
+    text) so the page-reading script can be adjusted when Zoom's markup isn't what it expects."""
+    try:
+        from applog import LOG_DIR
+        d = os.path.join(os.path.dirname(LOG_DIR), "chat_probes")
+        os.makedirs(d, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", session_name or "session")[:40] or "session"
+        path = os.path.join(d, f"{safe}_{_now_hhmmss().replace(':', '-')}.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"reader stats: {stats}\n\n{outline}\n")
+        return path
+    except Exception:
+        return ""
 
 
 # ── Poll automation mechanics ───────────────────────────────────────────

@@ -139,6 +139,14 @@ class Notifier(QObject):
             self._tray.show()
             self._tray.showMessage(title, msg, QSystemTrayIcon.Information, 6000)
 
+    def show_now(self, title: str, msg: str):
+        """A tray balloon right now, whatever the bell setting or window focus (used for moderator call-outs,
+        which the moderator must not miss)."""
+        self.shown.append((title, msg))
+        if self._tray is not None:
+            self._tray.show()
+            self._tray.showMessage(title, msg, QSystemTrayIcon.Warning, 10000)
+
     def hide_tray(self):
         if self._tray is not None:
             self._tray.hide()

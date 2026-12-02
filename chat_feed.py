@@ -69,6 +69,62 @@ def webhook_ok(url: str) -> bool:
     return isinstance(url, str) and url.startswith(WEBHOOK_PREFIX) and "/messages" in url
 
 
+# ── A moderator's PERSONAL room (call-out alerts) ───────────────────────
+# Besides the shared room above, each moderator can link ONE Google Chat room of their own (a space with
+# just them in it, or a DM space with an incoming webhook): call-out alerts (chat_watch.py) go to the shared
+# room AND to that room. The webhook URL is a secret, so it lives only in this PC's settings file
+# (%LOCALAPPDATA%\Command Center\settings.ini), is never logged, and is shown only as "…/spaces/XXXX/…" in
+# the app's messages (mask_webhook).
+PERSONAL_KEY = "chatwatch/personal_webhook"
+
+
+def mask_webhook(url: str) -> str:
+    """A form of the webhook that is safe to show or log: the space, never the key / token."""
+    m = re.search(r"/spaces/([^/?]+)", url or "")
+    return f"chat space {m.group(1)}" if m else "chat room"
+
+
+def get_personal_webhook(settings) -> str:
+    try:
+        url = str(settings.value(PERSONAL_KEY, "") or "").strip()
+    except Exception:
+        return ""
+    return url if webhook_ok(url) else ""
+
+
+def set_personal_webhook(settings, url: str) -> bool:
+    """Save (or, with an empty string, remove) the personal room. False when the text isn't a Google Chat webhook."""
+    url = (url or "").strip()
+    if url and not webhook_ok(url):
+        return False
+    settings.setValue(PERSONAL_KEY, url)
+    return True
+
+
+def post_now(url: str, text: str, thread_key: str = "", poster=None, sleep=time.sleep):
+    """Send ONE message to a webhook right now (blocking: call it from a thread). Returns (ok, problem).
+    Same retry rules as the feed: a 4xx other than 429 is a bad webhook / permission problem, so no retries."""
+    if not webhook_ok(url):
+        return False, "not a Google Chat webhook"
+    post = poster or ChatFeed._http_post
+    params = {"threadKey": thread_key, "messageReplyOption": "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"} if thread_key else {}
+    problem = ""
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            status = post(url, params, {"text": text})
+        except Exception as e:
+            status, problem = None, type(e).__name__
+        else:
+            if status is not None and 200 <= status < 300:
+                return True, ""
+            problem = f"HTTP {status}"
+            if status is not None and status < 500 and status != 429:
+                break
+        if attempt < len(RETRY_DELAYS):
+            sleep(RETRY_DELAYS[attempt])
+    return False, problem
+
+
 def sanitize(line: str, max_len: int = MAX_LINE_LENGTH) -> str:
     """One safe line (or "" when it must not be posted)."""
     if not line:
@@ -80,6 +136,16 @@ def sanitize(line: str, max_len: int = MAX_LINE_LENGTH) -> str:
     # needs "what happened", not addresses.
     if not line or _SECRET.search(line):
         return ""
+    line = _URL.sub("<link>", line)
+    line = _LONG_TOKEN.sub("<redacted>", line)
+    return line if len(line) <= max_len else line[: max_len - 1] + "…"
+
+
+def sanitize_callout(line: str, max_len: int = 360) -> str:
+    """A call-out alert for a Chat room. Unlike sanitize() it never DROPS the alert (a student typing the word
+    'password' must not make a call-out vanish): links become <link>, long opaque strings <redacted>, and the
+    text is cut to a sensible length."""
+    line = " ".join((line or "").split())
     line = _URL.sub("<link>", line)
     line = _LONG_TOKEN.sub("<redacted>", line)
     return line if len(line) <= max_len else line[: max_len - 1] + "…"
@@ -160,6 +226,21 @@ class ChatFeed:
     @property
     def configured(self) -> bool:
         return bool(self._url)
+
+    @property
+    def url(self) -> str:
+        return self._url
+
+    def prefix(self) -> str:
+        """'*Moderator* (PC name)' - who a message is from (also used by call-out posts)."""
+        return self._prefix()
+
+    def thread_key(self) -> str:
+        return self._thread_key()
+
+    def report(self, text: str):
+        """Report a posting problem (rate-limited, shown in the Event Log)."""
+        self._report(text)
 
     @property
     def enabled(self) -> bool:
