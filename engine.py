@@ -2185,17 +2185,89 @@ async def _read_chat(ctx, probe: bool = False):
         return None
 
 
+_CHAT_LABEL_RE = re.compile(r"^\s*Chat\s*$", re.IGNORECASE)
+_CHAT_MENU_ITEM_SELS = (
+    "[role='menuitem']", "li", "button", "[role='button']", ".more-button__item-box",
+)
+
+
+async def _visible_chat_menu_item(ctx):
+    """A VISIBLE 'Chat' entry of the toolbar's More menu (list row or tile), or None. Only an entry whose whole
+    text is 'Chat' counts, so 'Group chat'-style neighbours and big containers are never clicked."""
+    for sel in _CHAT_MENU_ITEM_SELS:
+        try:
+            loc = ctx.locator(sel).filter(has_text=_CHAT_LABEL_RE).filter(visible=True)
+            if await loc.count() > 0:
+                return loc.first
+        except Exception:
+            continue
+    try:                                            # unknown markup: any 'Chat' label INSIDE the More popup
+        loc = ctx.locator(".more-button__pop-menu").get_by_text(_CHAT_LABEL_RE).filter(visible=True)
+        if await loc.count() > 0:
+            return loc.first
+    except Exception:
+        pass
+    return None
+
+
+async def _more_popup_visible(ctx) -> bool:
+    try:
+        return await ctx.locator(".more-button__pop-menu").filter(visible=True).count() > 0
+    except Exception:
+        return False
+
+
+async def _close_more_menu(ctx):
+    """Close the More menu with Escape (it is a toggle, so clicking More again could just as well reopen it)."""
+    try:
+        kb = getattr(ctx, "keyboard", None) or ctx.page.keyboard
+        await kb.press("Escape")
+        await asyncio.sleep(0.4)
+    except Exception:
+        pass
+
+
+async def _open_chat_via_more(ctx) -> bool:
+    """The toolbar has no Chat button of its own (Zoom moves it into 'More' when the window is narrow or side
+    panels are open): open More and click its Chat entry. More is a toggle, so it is only clicked when its menu
+    isn't showing, and a menu without a Chat entry is closed again. Returns True if the Chat entry was clicked."""
+    more_btn = ctx.locator(_MORE_BTN_SEL).filter(visible=True)
+    if await more_btn.count() == 0:
+        return False
+    item = None
+    for _attempt in range(3):
+        item = await _visible_chat_menu_item(ctx)
+        if item is None and not await _more_popup_visible(ctx):
+            await _hover_click(ctx, more_btn.first)
+        for _ in range(8):                          # up to 2 s: the menu animates in
+            await asyncio.sleep(0.25)
+            item = await _visible_chat_menu_item(ctx)
+            if item is not None:
+                break
+        if item is not None or await _more_popup_visible(ctx):
+            break                                   # found it, or the menu is open and really has no Chat entry
+    if item is None:
+        if await _more_popup_visible(ctx):
+            await _close_more_menu(ctx)
+        return False
+    await _bbox_settled(item)                       # a tile that is still sliding in can be missed
+    await _hover_click(ctx, item)
+    await asyncio.sleep(1.0)
+    return True
+
+
 async def _open_chat_panel(ctx) -> bool:
-    """Click the toolbar's Chat button once and give the panel a moment to appear. The button is a toggle, so
-    the caller limits how often and how many times this runs (CHAT_OPEN_COOLDOWN_SECONDS / CHAT_OPEN_MAX_CLICKS).
+    """Open the chat panel with ONE click on the toolbar's Chat button - or, when the toolbar doesn't show one,
+    through More -> Chat - and give the panel a moment to appear. The button is a toggle, so the caller limits
+    how often and how many times this runs (CHAT_OPEN_COOLDOWN_SECONDS / CHAT_OPEN_MAX_CLICKS).
     Returns True if a click was made."""
     try:
         btn = ctx.locator(_CHAT_BTN_SEL).filter(visible=True)
-        if await btn.count() == 0:
-            return False
-        await _hover_click(ctx, btn.first)
-        await asyncio.sleep(1.0)
-        return True
+        if await btn.count() > 0:
+            await _hover_click(ctx, btn.first)
+            await asyncio.sleep(1.0)
+            return True
+        return await _open_chat_via_more(ctx)
     except Exception:
         return False
 
