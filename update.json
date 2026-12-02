@@ -1,15 +1,15 @@
 {
-  "version": "3.0.0",
+  "version": "2.9.1",
   "runtime_id": "5d9f12a5a48572aebb564e0b8c61355e",
-  "notes": "3.0.0: moderator call-out alerts - when someone says 'moderator' or tags the launch account in a live session's chat, you get an always-on-top pop-up, a message in the shared Google Chat room, and a message in your own personal Google Chat room if you link one (new button next to the chat button); includes 2.9.1 (Prism session started once the 15-minute launch window is open)",
+  "notes": "2.9.1: if Prism has not made a session's meeting, the app now starts it in Prism as soon as the 15-minute launch window opens and two link checks come back empty (was: 10 minutes before the start); includes 2.9.0 (Prism type and group worked out from the Session ID), fixed Zoom session start, polls retried until the session ends",
   "exe": {
-    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v3.0.0/Zoom_Ai_latest.exe",
-    "sha256": "99b9ac48d5f0dc764a88c9927fea7bd639a9f3913fb0b075e3c4096c5b108abc",
-    "size": 12331946
+    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v2.9.1/Zoom_Ai_latest.exe",
+    "sha256": "48a0da44a8d7aa819b56fef2db55759dc2fefce1c5e664d1c0cc91a640633f0a",
+    "size": 12306385
   },
   "pack": {
-    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v3.0.0/CommandCenter_Pack_v3.0.0.zip",
-    "sha256": "ac896fd7ce6351e70ef22b7071953b9ce996e68ff4756de18a7aaf82ea0fdcb1",
-    "size": 96490141
+    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v2.9.1/CommandCenter_Pack_v2.9.1.zip",
+    "sha256": "04df12b11756e865b3c36460cef2725038a360814b1bc4215b5b972f883a1d71",
+    "size": 96464282
   }
 }
