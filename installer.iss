@@ -23,7 +23,7 @@
 ; touch (or register over) a real installation.
 
 #define MyAppName "Zoom + Prism Command Center"
-#define MyAppVersion "3.0.1"
+#define MyAppVersion "3.0.2"
 #define MyAppPublisher "upGrad Education"
 #define MyAppExeName "Zoom_Ai_latest.exe"
 

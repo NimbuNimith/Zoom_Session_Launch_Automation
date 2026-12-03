@@ -112,10 +112,17 @@ CHAT_OPEN_COOLDOWN_SECONDS = 8           # the Chat button is a TOGGLE: never cl
 CHAT_OPEN_MAX_CLICKS = 4                 # ... after this many clicks in a row that never produced a recognisable panel, ...
 CHAT_OPEN_SLOW_COOLDOWN_SECONDS = 120    # ... only try this often (the panel may simply be unrecognisable; don't flap it)
 CHAT_PROBE_AFTER_READS = 3               # reads in a row without a recognised chat before the page outline is saved
+# Checked on a live Zoom web-client meeting (Dec 2026): the toolbar's Chat button is labelled "open the chat panel"
+# (plus " N unread message(s)" when something is waiting) while the chat is closed and "close the chat panel" while
+# it is open; next to it sits a separate "Chat Settings" arrow, and inside the chat window a "More chat options"
+# button - none of those may be clicked to OPEN the chat.
+_CHAT_NOT = ":not([aria-label*='settings' i]):not([aria-label*='close' i]):not([aria-label*='more chat' i])"
 _CHAT_BTN_SEL = (
-    "button[aria-label*='chat' i], [role='button'][aria-label*='chat' i], "
-    "button:has-text('Chat'), [class*='footer'] [class*='chat' i]"
+    "button[aria-label*='open the chat panel' i], "
+    f"button[aria-label*='chat' i]{_CHAT_NOT}, [role='button'][aria-label*='chat' i]{_CHAT_NOT}, "
+    f"button:has-text('Chat'){_CHAT_NOT}, [class*='footer'] [class*='chat' i]"
 )
+_CHAT_OPEN_BTN_SEL = "button[aria-label*='close the chat panel' i]"
 
 _PARTICIPANTS_BTN_SEL = (
     "button:has-text('Participants'), "
@@ -2037,7 +2044,7 @@ class Engine:
                 st.me_names.append(name)
 
         stats = data.get("stats") or {}
-        if data.get("panel") and stats.get("layer") == "classes" and stats.get("found", 0) >= 0:
+        if data.get("panel") and stats.get("layer") in ("zoom-dom", "classes") and stats.get("found", 0) >= 0:
             st.unrecognised_reads = 0
         else:
             st.unrecognised_reads += 1
@@ -2262,6 +2269,8 @@ async def _open_chat_panel(ctx) -> bool:
     how often and how many times this runs (CHAT_OPEN_COOLDOWN_SECONDS / CHAT_OPEN_MAX_CLICKS).
     Returns True if a click was made."""
     try:
+        if await ctx.locator(_CHAT_OPEN_BTN_SEL).filter(visible=True).count() > 0:
+            return False                            # Zoom says the chat is already open: clicking would CLOSE it
         btn = ctx.locator(_CHAT_BTN_SEL).filter(visible=True)
         if await btn.count() > 0:
             await _hover_click(ctx, btn.first)
