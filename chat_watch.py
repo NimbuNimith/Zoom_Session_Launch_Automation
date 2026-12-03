@@ -125,10 +125,15 @@ class ChatWatchState:
         fresh = []
         for m in messages:
             sender, text = m.get("sender", "") or "", m.get("text", "") or ""
-            key = (sender, text)
-            k = counts.get(key, 0)
-            counts[key] = k + 1
-            h = _hash(sender, text, k)
+            mid = m.get("id", "") or ""
+            if mid:
+                # Zoom's own unique id for the message: stays the same however the visible window of rows shifts
+                h = hashlib.sha1(("id\x1f" + mid).encode("utf-8", "replace")).hexdigest()[:16]
+            else:
+                key = (sender, text)
+                k = counts.get(key, 0)
+                counts[key] = k + 1
+                h = _hash(sender, text, k)
             if h in self.seen:
                 continue
             self.seen[h] = True
@@ -168,6 +173,26 @@ def format_chat_line(session_label: str, sender: str, text: str, reason: str) ->
     """The Google Chat text (shared room and personal room)."""
     return "📣 CALL-OUT — " + format_alert(session_label, sender, text, reason)
 
+
+# ── Keep the chat scrolled to its newest message ─────────────────────────
+# Zoom's chat list only draws the rows that are in view. When the list is scrolled up (a person scrolled, or a
+# window too short to show it all), a message that arrives below the visible part is NOT in the page, so a
+# read cannot see it until someone scrolls down (found in the first live test). Before every read this scrolls
+# the chat list's scrolling element to its end. Returns True if it moved anything. It only ever touches the
+# chat list's own scroll position.
+SCROLL_CHAT_JS = r"""
+() => {
+  const list = document.querySelector('.chat-container__chat-list');
+  if (!list) return false;
+  let moved = false;
+  for (const e of [list, ...list.querySelectorAll('*')]) {
+    if (!/(auto|scroll)/.test(getComputedStyle(e).overflowY)) continue;
+    if (e.scrollHeight <= e.clientHeight + 4) continue;
+    if (e.scrollTop + e.clientHeight < e.scrollHeight - 4) { e.scrollTop = e.scrollHeight; moved = true; }
+  }
+  return moved;
+}
+"""
 
 # ── The script that runs INSIDE the Zoom meeting page ────────────────────
 # Returns {panel: bool, messages: [{sender, text}], me: [names], stats: {...}, outline: str|None}.
@@ -236,7 +261,9 @@ PAGE_READ_JS = r"""
         let text = (ed.innerText || ed.textContent || '').trim();
         if (!text && pa) text = pa[4].trim();
         const sender = (cur && aria.startsWith(cur + ' to ')) ? cur : ((pa && pa[1].trim()) || cur);
-        if (text) messages.push({sender, text});
+        // Zoom gives every message text box a unique id ("5-{guid}"): a stable key even when the list only
+        // draws the rows in view and the rows around it change.
+        if (text) messages.push({sender, text, id: ((tb.id || '').match(/\{[0-9a-f-]{36}\}/i) || [''])[0]});
       }
     }
   }

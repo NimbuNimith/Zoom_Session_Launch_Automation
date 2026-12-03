@@ -37,7 +37,7 @@ from browser_setup import required_revision, browser_exe_path, remove_other_revi
 from zoom_start import valid_start_url, redact_secrets
 from network_watch import NetworkWatch, probe_once, CHECK_EVERY as NETWORK_CHECK_EVERY
 from prism_status_push import push_prism_live_status_async
-from chat_watch import ChatWatchState, PAGE_READ_JS, match_callout, clean_name
+from chat_watch import ChatWatchState, PAGE_READ_JS, SCROLL_CHAT_JS, match_callout, clean_name
 
 MAX_SESSIONS_PER_ACCOUNT = 2
 
@@ -111,7 +111,8 @@ CHAT_READ_TIMEOUT_SECONDS = 8
 CHAT_OPEN_COOLDOWN_SECONDS = 8           # the Chat button is a TOGGLE: never click it again sooner than this ...
 CHAT_OPEN_MAX_CLICKS = 4                 # ... after this many clicks in a row that never produced a recognisable panel, ...
 CHAT_OPEN_SLOW_COOLDOWN_SECONDS = 120    # ... only try this often (the panel may simply be unrecognisable; don't flap it)
-CHAT_PROBE_AFTER_READS = 3               # reads in a row without a recognised chat before the page outline is saved
+CHAT_SCROLL_SETTLE_SECONDS = 0.4         # after scrolling the chat to its end, let Zoom draw the rows that came into view
+CHAT_PROBE_AFTER_READS = 3              # reads in a row without a recognised chat before the page outline is saved
 # Checked on a live Zoom web-client meeting (Dec 2026): the toolbar's Chat button is labelled "open the chat panel"
 # (plus " N unread message(s)" when something is waiting) while the chat is closed and "close the chat panel" while
 # it is open; next to it sits a separate "Chat Settings" arrow, and inside the chat window a "More chat options"
@@ -2187,6 +2188,13 @@ async def _read_chat(ctx, probe: bool = False):
     """One read of the chat panel inside the meeting page (chat_watch.PAGE_READ_JS), or None when the page
     can't be read right now."""
     try:
+        try:
+            # a list scrolled away from its end doesn't draw the newest rows: bring them into view first
+            if await asyncio.wait_for(ctx.evaluate(SCROLL_CHAT_JS), 3):
+                await asyncio.sleep(CHAT_SCROLL_SETTLE_SECONDS)
+                await asyncio.wait_for(ctx.evaluate(SCROLL_CHAT_JS), 3)     # rows that just appeared push the end further down
+        except Exception:
+            pass
         return await asyncio.wait_for(ctx.evaluate(PAGE_READ_JS, probe), CHAT_READ_TIMEOUT_SECONDS)
     except Exception:
         return None
