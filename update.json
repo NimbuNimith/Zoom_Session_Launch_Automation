@@ -1,15 +1,15 @@
 {
-  "version": "2.9.1",
+  "version": "2.9.2",
   "runtime_id": "5d9f12a5a48572aebb564e0b8c61355e",
-  "notes": "2.9.1: if Prism has not made a session's meeting, the app now starts it in Prism as soon as the 15-minute launch window opens and two link checks come back empty (was: 10 minutes before the start); includes 2.9.0 (Prism type and group worked out from the Session ID), fixed Zoom session start, polls retried until the session ends",
+  "notes": "2.9.2: if Cloudflare blocks the PC when it asks Prism for a session link or to mark it started, the app now asks through the Google script instead; includes 2.9.1",
   "exe": {
-    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v2.9.1/Zoom_Ai_latest.exe",
-    "sha256": "48a0da44a8d7aa819b56fef2db55759dc2fefce1c5e664d1c0cc91a640633f0a",
-    "size": 12306385
+    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v2.9.2/Zoom_Ai_latest.exe",
+    "sha256": "f35239f9b93f4637ea113125c721ec9daf179b44f4746fe3a94b9832e0fdc65e",
+    "size": 12311042
   },
   "pack": {
-    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v2.9.1/CommandCenter_Pack_v2.9.1.zip",
-    "sha256": "04df12b11756e865b3c36460cef2725038a360814b1bc4215b5b972f883a1d71",
-    "size": 96464282
+    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v2.9.2/CommandCenter_Pack_v2.9.2.zip",
+    "sha256": "36f0d591bd5577ba63e7b1075bf806870291bf8868105ef7d824543b28d83d9c",
+    "size": 96468025
   }
 }
