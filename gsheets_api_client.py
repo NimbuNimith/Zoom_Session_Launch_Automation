@@ -242,6 +242,39 @@ class GSheetsAPIClient:
             raise GSheetsError('ZOOM_NO_START_URL', 'The script returned success but no start link', resp.status_code)
         return url
 
+    def prism_relay(self, action: str, **params) -> Dict[str, Any]:
+        """Asks the Apps Script to make a fixed Prism call from Google's servers (`action=prism_lookup` or
+        `prism_status`), for when Cloudflare refuses the request from this PC. Returns the script's reply
+        (its `data` is Prism's GraphQL `data`). Needs this build's app key (zoom_start.app_key). Raises
+        GSheetsError like fetch_token; PRISM_HTTP / PRISM_ERROR carry Prism's own answer in the message."""
+        from zoom_start import app_key
+        key = app_key()
+        if not key:
+            raise GSheetsError('NO_APP_KEY', 'This build has no app key for the Google-side Prism relay', 0)
+        query = {'action': action, 'key': key}
+        query.update({k: v for k, v in params.items() if v not in (None, '')})
+        try:
+            resp = self.session.get(self.base_url, timeout=max(self.timeout, 45), params=query)
+        except requests.Timeout:
+            raise GSheetsError('TIMEOUT', 'The Google-side Prism relay timed out', 408)
+        except requests.RequestException as e:
+            raise GSheetsError('NETWORK_ERROR', f'Network error: {type(e).__name__}', 0)
+        if resp.status_code != 200:
+            raise GSheetsError('HTTP_ERROR', f'Status {resp.status_code}', resp.status_code)
+        try:
+            data = resp.json()
+        except ValueError:
+            raise GSheetsError('INVALID_JSON', 'Response is not valid JSON', resp.status_code)
+        if not data.get('success'):
+            msg = data.get('message', '')
+            if data.get('http'):
+                msg = f"HTTP {data['http']}: {msg}"
+            # An Apps Script deployment that predates the relay treats the call as a roster lookup.
+            if data.get('error') == 'MISSING_PARAMS':
+                msg = 'The Apps Script has no Prism relay yet (needs the new deployment version)'
+            raise GSheetsError(data.get('error', 'UNKNOWN'), msg, resp.status_code)
+        return data
+
     def _normalize_session(self, raw: Dict[str, Any]) -> Dict[str, str]:
         """Ensure all CSV_FORMAT.md columns exist with string values."""
         csv_columns = [

@@ -32,6 +32,7 @@ import os
 import asyncio
 import requests
 
+import prism_relay
 from prism_token import get_cached_token
 
 PRISM_GRAPHQL_URL = "https://lxp-api.upgrad.com/graphql"
@@ -55,8 +56,18 @@ def _headers(role: str = "delivery-manager"):
     }
 
 
-def _post(payload, role: str = "delivery-manager", timeout=30):
+def _post(payload, role: str = "delivery-manager", timeout=30, relay=None):
+    """relay: (prism_type, id, group_id) - what the Google-side relay needs to make the same call if
+    Cloudflare refuses this PC's request (see prism_relay.py)."""
+    def _via_relay():
+        return {"data": prism_relay.push_status(*relay)}
+
+    if relay and prism_relay.relay_preferred():
+        return _via_relay()
     resp = requests.post(PRISM_GRAPHQL_URL, headers=_headers(role), json=payload, timeout=timeout)
+    if relay and prism_relay.is_cloudflare_block(resp.status_code, resp.text):
+        prism_relay.note_blocked()
+        return _via_relay()
     try:
         resp.raise_for_status()
     except requests.exceptions.HTTPError as e:
@@ -98,7 +109,7 @@ def push_session_status(session_id, status="started"):
         "variables": {"where": {"id": session_id}, "data": {"status": status}},
         "query": _SESSION_MUTATION,
     }
-    return _post(payload, role="live-session-head")
+    return _post(payload, role="live-session-head", relay=("session", session_id, None))
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +131,7 @@ def push_workshop_session_status(workshop_session_id, status="started"):
         "variables": {"where": {"id": workshop_session_id}, "data": {"status": status}},
         "query": _WORKSHOP_SESSION_MUTATION,
     }
-    return _post(payload, role="delivery-manager")
+    return _post(payload, role="delivery-manager", relay=("workshop-session", workshop_session_id, None))
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +160,8 @@ def push_session_group_session_status(session_group_id, session_group_session_id
         },
         "query": _SESSION_GROUP_SESSION_MUTATION,
     }
-    return _post(payload, role="delivery-manager")
+    return _post(payload, role="delivery-manager",
+                 relay=("session-group-session", session_group_session_id, session_group_id))
 
 
 # ---------------------------------------------------------------------------

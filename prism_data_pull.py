@@ -40,6 +40,7 @@ import asyncio
 import requests
 from openpyxl import load_workbook
 
+import prism_relay
 from prism_token import get_cached_token
 
 PRISM_GRAPHQL_URL = "https://lxp-api.upgrad.com/graphql"
@@ -122,7 +123,11 @@ def infer_prism_type(entity: str, group_id: str) -> str:
     return ""
 
 
-def _fetch_sessions(session_ids, query, with_group=True):
+def _query_data(session_ids, query, with_group):
+    """Prism's `data` for the liveSessions lookup. Made from this PC; if Cloudflare refuses that (HTTP 403
+    block page), the same lookup is made from Google's side through the Apps Script (see prism_relay.py)."""
+    if prism_relay.relay_preferred():
+        return prism_relay.lookup(session_ids, with_group)
     payload = {
         "query": query,
         "variables": {
@@ -133,6 +138,9 @@ def _fetch_sessions(session_ids, query, with_group=True):
         },
     }
     resp = requests.post(PRISM_GRAPHQL_URL, headers=_headers(), json=payload, timeout=30)
+    if prism_relay.is_cloudflare_block(resp.status_code, resp.text):
+        prism_relay.note_blocked()
+        return prism_relay.lookup(session_ids, with_group)
     try:
         resp.raise_for_status()
     except requests.exceptions.HTTPError as e:
@@ -148,6 +156,11 @@ def _fetch_sessions(session_ids, query, with_group=True):
     data = resp.json()
     if "errors" in data:
         raise RuntimeError(f"Prism API error: {data['errors']}")
+    return data["data"]
+
+
+def _fetch_sessions(session_ids, query, with_group=True):
+    data = {"data": _query_data(session_ids, query, with_group)}
 
     by_id = {}
     for item in data["data"]["liveSessions"]["result"]:
