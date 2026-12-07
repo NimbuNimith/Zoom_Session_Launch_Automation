@@ -1,15 +1,15 @@
 {
-  "version": "3.0.4",
+  "version": "3.1.0",
   "runtime_id": "5d9f12a5a48572aebb564e0b8c61355e",
-  "notes": "3.0.4: moderator call-out alerts - when someone says 'moderator' or tags the launch account in a live session's chat, you get an always-on-top pop-up and a message in the shared Google Chat room (and in your own personal room if you link one); the chat reader now works wherever Zoom puts the Chat button and however the chat is laid out; if Cloudflare blocks the PC when it asks Prism for a session link or to mark it started, the app asks through the Google script instead; includes 2.9.2",
+  "notes": "3.1.0: a moderator call-out now highlights its session's row until you go there, and a new Go to session button (on the row, in the pop-up, or by double-clicking an alert) brings that session's window to the front; the table is much narrower - launch, end, retry and poll are small round buttons (hover for the name), Start and End are one Time column, and the detail columns sit behind a toolbar button; includes 3.0.4 (chat call-out alerts, Prism Cloudflare fallback)",
   "exe": {
-    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v3.0.4/Zoom_Ai_latest.exe",
-    "sha256": "46f6aa98323e378459f9c8ddb7501b72d221e74adfbdc6d91d3e0dfd422ea9ef",
-    "size": 12340522
+    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v3.1.0/Zoom_Ai_latest.exe",
+    "sha256": "37d98e950560da755919665df13a2f6deb7cd555af1887b63a8f7958634d8a9e",
+    "size": 12357261
   },
   "pack": {
-    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v3.0.4/CommandCenter_Pack_v3.0.4.zip",
-    "sha256": "ac57108cdf742874b4b8090a5b5f4972d9ae992db2e647fc2ade4e31114ca082",
-    "size": 96497832
+    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v3.1.0/CommandCenter_Pack_v3.1.0.zip",
+    "sha256": "e1db0ecb33c1f267b0a84469288deecb255f90afabbcac665c6f6addfa72d3cf",
+    "size": 96513829
   }
 }
