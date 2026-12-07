@@ -38,6 +38,7 @@ from zoom_start import valid_start_url, redact_secrets
 from network_watch import NetworkWatch, probe_once, CHECK_EVERY as NETWORK_CHECK_EVERY
 from prism_status_push import push_prism_live_status_async
 from chat_watch import ChatWatchState, PAGE_READ_JS, SCROLL_CHAT_JS, match_callout, clean_name
+import window_focus
 
 MAX_SESSIONS_PER_ACCOUNT = 2
 
@@ -1414,6 +1415,44 @@ class Engine:
             except Exception: pass
             await self.cleanup_session(url)
             self.model.set_fields(url, status="❌ Force Closed", action="Closed")
+
+    # ── Go to a session's window ─────────────────────────────────────
+    async def focus_session(self, url: str) -> bool:
+        """Brings this session's browser window to the front (the moderator call-out's "go to session"). False if
+        the session has no open window. The page's tab is selected through Playwright; the window itself is raised
+        with the Windows API, because the browser process is usually not allowed to take the foreground (see
+        window_focus.py). A marker is put in the page <title> for a moment to tell sessions with identical page
+        titles apart; the original title is restored right away."""
+        m = self.model.get(url)
+        page = getattr(m, "page", None) if m else None
+        if page is None:
+            return False
+        try:
+            if page.is_closed():
+                return False
+            await page.bring_to_front()
+        except Exception:
+            return False
+        marker = "CCFOCUS" + os.urandom(4).hex()
+        try:
+            old_title = await page.evaluate("(mk) => { const t = document.title; document.title = mk + ' ' + t; return t; }", marker)
+        except Exception:
+            return True                      # the tab was selected; the window could not be marked
+        try:
+            hwnd = None
+            for _ in range(8):               # the window title follows the page title within a moment
+                hwnd = window_focus.find_window_by_title_part(marker)
+                if hwnd:
+                    break
+                await asyncio.sleep(0.08)
+        finally:
+            try:
+                await page.evaluate("(t) => { document.title = t; }", old_title)
+            except Exception:
+                pass
+        if hwnd:
+            window_focus.raise_window(hwnd)
+        return True
 
     # ── Retry ────────────────────────────────────────────────────────
     def force_retry(self, url: str):

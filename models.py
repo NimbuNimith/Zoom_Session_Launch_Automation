@@ -15,13 +15,15 @@ second at 100+ sessions" NFR).
 """
 
 import re
+import time as _time
+from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from typing import Optional, Any
 
 from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, QPersistentModelIndex
 
 import theme
-from theme import DOT_COLOR_ROLE, font_mono
+from theme import DOT_COLOR_ROLE, CALLOUT_ROLE, ACTIONS_ROLE, font_mono
 
 
 @dataclass
@@ -64,6 +66,11 @@ class SessionModel:
     ending: bool = False                    # End Session in progress: the app itself is about to close the window
     reclaim_host_pending: bool = False      # set when the window was closed by hand: the relaunch may join as co-host
 
+    # Moderator call-out (chat_watch.py): the row is highlighted until the moderator goes to the session or clears it
+    callout_pending: bool = False
+    callout_sender: str = ""
+    callout_at: float = 0.0                 # time.time() of the latest call-out
+
     def is_zoom(self) -> bool:  return self.session_type == "ZOOM"
     def is_prism(self) -> bool: return self.session_type == "PRISM"
 
@@ -93,26 +100,103 @@ COLUMNS = [
     ("program_name",   "Program"),
     ("session_name",   "Topic / Name"),
     ("moderator_name", "Moderator"),
-    ("start_time",     "Start Time"),
-    ("end_time",       "End Time"),
+    ("time",           "Time"),
     ("host_name",      "Host"),
     ("cohosts",        "Co-Host(s)"),
-    ("participant_count", "Participants"),
-    ("launched_at",    "Launched At"),
+    ("participant_count", "Attendees"),
+    ("launched_at",    "Launched"),
     ("status",         "Status"),
-    ("action",         "Action"),
-    ("retry",          "Retry"),
+    ("actions",        "Actions"),          # circular buttons: launch / end / retry / poll / go to session
     ("poll_status",    "Poll"),
     ("poll_select",    "Poll Select"),
-    ("poll_action",    "Poll Action"),
-    ("prism_type",     "Prism Type"),
     ("prism_sync",     "Prism Sync"),
+    # Detail columns: hidden by default (the toolbar's columns button shows them) to keep the table narrow.
+    ("start_time",     "Start Time"),
+    ("end_time",       "End Time"),
+    ("prism_type",     "Prism Type"),
     ("session_id",     "Session ID"),
     ("meeting_code",   "Meeting Code"),
 ]
+EXTRA_COLUMNS = ("start_time", "end_time", "prism_type", "session_id", "meeting_code")
 COL_INDEX = {key: i for i, (key, _) in enumerate(COLUMNS)}
 
-_MONO_COLS = {"start_time", "end_time", "launched_at", "session_id", "meeting_code"}
+_MONO_COLS = {"start_time", "end_time", "time", "launched_at", "session_id", "meeting_code"}
+
+
+def _parse_clock(raw: str):
+    """A start/end value (ISO with or without Z / offset, or '9:30 AM' / '09:30') as a local datetime, or None.
+    Same reading as the auto-pilot's: a value with Z or an offset is UTC and is shown in this PC's time zone."""
+    raw = str(raw or "").strip()
+    if not raw:
+        return None
+    is_utc = raw.endswith("Z") or bool(re.search(r"[+-]\d{2}:\d{2}$", raw))
+    iso = re.sub(r"(Z|[+-]\d{2}:\d{2})$", "", re.sub(r"\.\d+", "", raw))
+    dt = None
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"):
+        try:
+            dt = datetime.strptime(iso, fmt)
+            break
+        except ValueError:
+            continue
+    if dt is None:
+        t = raw.lower()
+        t = re.sub(r"(\d)(am|pm)", r"\1 \2", t)
+        for fmt in ("%I:%M %p", "%H:%M:%S", "%H:%M"):
+            try:
+                dt = datetime.strptime(t, fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return None
+    if is_utc:
+        offset = -(_time.altzone if _time.daylight and _time.localtime().tm_isdst > 0 else _time.timezone)
+        dt = dt + timedelta(seconds=offset)
+    return dt
+
+
+def format_time_range(start: str, end: str) -> str:
+    """'09:30 - 11:00' for the merged Time column (the raw text if a value can't be read)."""
+    a, b = _parse_clock(start), _parse_clock(end)
+    fa = a.strftime("%H:%M") if a else str(start or "").strip()
+    fb = b.strftime("%H:%M") if b else str(end or "").strip()
+    if fa and fb:
+        return f"{fa} \u2013 {fb}"
+    return fa or fb
+
+
+def _window_open(page) -> bool:
+    if page is None:
+        return False
+    try:
+        return not page.is_closed()
+    except Exception:
+        return True
+
+
+def row_actions(m: "SessionModel") -> list:
+    """The circular buttons a row shows, left to right: its main action, retry, poll, and go-to-session.
+    Each is {"id", "icon", "tip", "tone"}; the tip (the old text label) shows on hover."""
+    out = []
+    action = m.action or ""
+    if "Relaunch" in action:
+        out.append({"id": "action", "icon": "refresh", "tip": "Relaunch - the session window was closed", "tone": "primary"})
+    elif "Launch" in action:
+        out.append({"id": "action", "icon": "play", "tip": "Launch session", "tone": "primary"})
+    elif "End" in action:
+        out.append({"id": "action", "icon": "stop", "tip": "End session", "tone": "danger"})
+    elif "JOIN" in action:
+        out.append({"id": "action", "icon": "join", "tip": "Join as guest", "tone": "primary"})
+    if "RETRY" in (m.retry or ""):
+        out.append({"id": "retry", "icon": "retry", "tip": "Retry", "tone": "warn"})
+    if "Launch Poll" in (m.poll_action or ""):
+        out.append({"id": "poll", "icon": "poll", "tip": "Launch poll: " + (m.selected_poll or "default poll"), "tone": "primary"})
+    if _window_open(m.page):
+        if m.callout_pending:
+            out.append({"id": "jump", "icon": "jump", "tip": "Someone called the moderator here - go to this session's window", "tone": "alert"})
+        else:
+            out.append({"id": "jump", "icon": "jump", "tip": "Go to this session's window", "tone": ""})
+    return out
 
 
 def _derived(model: SessionModel, key: str):
@@ -122,6 +206,10 @@ def _derived(model: SessionModel, key: str):
         return model.display_session_id()
     if key == "poll_select":
         return model.selected_poll or "Default"
+    if key == "time":
+        return format_time_range(model.start_time, model.end_time)
+    if key == "actions":
+        return ""                                    # painted as circular buttons (ACTIONS_ROLE)
     return getattr(model, key, "")
 
 
@@ -186,9 +274,13 @@ class SessionTableModel(QAbstractTableModel):
             return str(_derived(model, key))
         if role == DOT_COLOR_ROLE:
             return _dot_color_for(model, key)
+        if role == CALLOUT_ROLE:
+            return model.callout_pending
+        if role == ACTIONS_ROLE:
+            return row_actions(model) if key == "actions" else None
         if role == Qt.FontRole and key in _MONO_COLS:
             return self._mono_font
-        if role == Qt.TextAlignmentRole and key in ("participant_count", "start_time", "end_time", "launched_at"):
+        if role == Qt.TextAlignmentRole and key in ("participant_count", "start_time", "end_time", "time", "launched_at"):
             return Qt.AlignCenter
         return None
 
@@ -257,21 +349,37 @@ class SessionTableModel(QAbstractTableModel):
 
         row = self._urls.index(url)
         model = self._rows[url]
+        # A finished session has nothing left to jump to: its call-out highlight goes with it.
+        if "status" in kwargs and ("Ended" in str(kwargs["status"]) or "Closed" in str(kwargs["status"])) and model.callout_pending and "callout_pending" not in kwargs:
+            kwargs["callout_pending"] = False
         cols_touched = set()
+        actions_col = COL_INDEX["actions"]
         for k, v in kwargs.items():
             setattr(model, k, v)
             if k == "cohost_names":
                 cols_touched.add(COL_INDEX["cohosts"])
             elif k in ("available_polls", "selected_poll"):
-                cols_touched.add(COL_INDEX["poll_select"])
+                cols_touched.update((COL_INDEX["poll_select"], actions_col))
+            elif k in ("action", "retry", "poll_action", "page", "status"):
+                cols_touched.add(actions_col)
+                if k in COL_INDEX:
+                    cols_touched.add(COL_INDEX[k])
+            elif k in ("start_time", "end_time"):
+                cols_touched.update((COL_INDEX[k], COL_INDEX["time"]))
+            elif k == "callout_pending":
+                cols_touched.add(actions_col)
             elif k in COL_INDEX:
                 cols_touched.add(COL_INDEX[k])
             elif k in ("prism_session_id",):
                 cols_touched.add(COL_INDEX["session_id"])
+        if "callout_pending" in kwargs:
+            # The whole row's look changes (tint + bar), not just one cell.
+            self.dataChanged.emit(self.index(row, 0), self.index(row, self.columnCount() - 1),
+                                  [Qt.DisplayRole, DOT_COLOR_ROLE, CALLOUT_ROLE, ACTIONS_ROLE])
         # status/prism_sync changes also affect the dot (same cell, no extra column)
         for c in sorted(cols_touched):
             idx = self.index(row, c)
-            self.dataChanged.emit(idx, idx, [Qt.DisplayRole, DOT_COLOR_ROLE])
+            self.dataChanged.emit(idx, idx, [Qt.DisplayRole, DOT_COLOR_ROLE, ACTIONS_ROLE])
 
     def row_of(self, url: str) -> Optional[int]:
         try:
