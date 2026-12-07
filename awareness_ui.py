@@ -29,6 +29,9 @@ MAX_ALERTS_SHOWN = 50
 
 
 class CalloutAlertWindow(QDialog):
+    jump_requested = Signal(str)        # the moderator wants this session's window (its join_url)
+    cleared_all = Signal()              # "Clear all": every call-out is dismissed
+
     def __init__(self, parent=None, icon=None):
         super().__init__(parent)
         self.setWindowTitle("Moderator call-out")
@@ -53,10 +56,19 @@ class CalloutAlertWindow(QDialog):
 
         self.list = QListWidget()
         self.list.setWordWrap(True)
-        self.list.setStyleSheet(f"QListWidget {{ border: 1px solid {theme.LINE}; }} QListWidget::item {{ padding: 6px; }}")
+        self.list.setStyleSheet(f"QListWidget {{ border: 1px solid {theme.LINE}; }} QListWidget::item {{ padding: 6px; }} "
+                                f"QListWidget::item:selected {{ background: {theme.SURFACE_RAISED}; color: {theme.INK}; border-left: 3px solid {theme.AMBER}; }}")
+        self.list.itemDoubleClicked.connect(lambda _item: self.go_to_selected())
+        self.list.currentItemChanged.connect(lambda *_: self._sync_go_button())
         v.addWidget(self.list, 1)
 
         row = QHBoxLayout()
+        self.btn_go = QPushButton("Go to session")
+        self.btn_go.setObjectName("ToolBtn")
+        self.btn_go.setCursor(Qt.PointingHandCursor)
+        self.btn_go.setToolTip("Bring this session's window to the front (double-click an alert does the same)")
+        self.btn_go.clicked.connect(self.go_to_selected)
+        row.addWidget(self.btn_go)
         row.addStretch(1)
         self.btn_clear = QPushButton("Clear all")
         self.btn_clear.setObjectName("ToolBtn")
@@ -70,9 +82,12 @@ class CalloutAlertWindow(QDialog):
         row.addWidget(self.btn_hide)
         v.addLayout(row)
 
-    def add_alert(self, text: str):
+    def add_alert(self, text: str, url: str = ""):
         item = QListWidgetItem(f"{datetime.now().strftime('%H:%M:%S')}   {text}")
+        item.setData(Qt.UserRole, url or "")
         self.list.insertItem(0, item)
+        self.list.setCurrentRow(0)                  # the newest alert is the one "Go to session" targets by default
+        self._sync_go_button()
         while self.list.count() > MAX_ALERTS_SHOWN:
             self.list.takeItem(self.list.count() - 1)
         if not self._placed:
@@ -89,9 +104,32 @@ class CalloutAlertWindow(QDialog):
         except Exception:
             pass
 
+    def _sync_go_button(self):
+        self.btn_go.setEnabled(bool(self._target_url()))
+
+    def _target_url(self) -> str:
+        """The session of the selected alert, else of the newest one."""
+        item = self.list.currentItem() or (self.list.item(0) if self.list.count() else None)
+        return str(item.data(Qt.UserRole) or "") if item else ""
+
+    def go_to_selected(self):
+        url = self._target_url()
+        if url:
+            self.jump_requested.emit(url)
+
+    def remove_session(self, url: str):
+        """Drops every alert of one session (the moderator went there); hides the window when none are left."""
+        for i in range(self.list.count() - 1, -1, -1):
+            if str(self.list.item(i).data(Qt.UserRole) or "") == url:
+                self.list.takeItem(i)
+        if self.list.count() == 0:
+            self.hide()
+        self._sync_go_button()
+
     def clear_all(self):
         self.list.clear()
         self.hide()
+        self.cleared_all.emit()
 
     def count(self) -> int:
         return self.list.count()

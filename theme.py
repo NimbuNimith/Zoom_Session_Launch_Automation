@@ -47,10 +47,12 @@ re-rendered on palette change) also need an explicit rebuild on toggle —
 see main_window.py's _apply_theme().
 """
 
-from PySide6.QtCore import Qt, QRectF, QByteArray
-from PySide6.QtGui import QColor, QIcon, QPixmap, QPainter, QFont, QFontDatabase, QGuiApplication
+import re
+
+from PySide6.QtCore import Qt, QRectF, QRect, QByteArray, QEvent, Signal
+from PySide6.QtGui import QColor, QIcon, QPixmap, QPainter, QFont, QFontDatabase, QGuiApplication, QPen
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QStyledItemDelegate, QStyle
+from PySide6.QtWidgets import QStyledItemDelegate, QStyle, QToolTip
 
 # ── Palettes ─────────────────────────────────────────────────────────────
 # Real monitoring tools (Grafana, Datadog, a Bloomberg terminal) reserve
@@ -184,6 +186,10 @@ _ICONS = {
     "chevron": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
     "clock":   '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg>',
     "sun":     '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4.3"/><path d="M12 2.5v2.6M12 18.9v2.6M4.1 4.1l1.85 1.85M18.05 18.05l1.85 1.85M2.5 12h2.6M18.9 12h2.6M4.1 19.9l1.85-1.85M18.05 5.95l1.85-1.85"/></svg>',
+    "jump":    '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>',
+    "poll":    '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" stroke-linecap="round"><path d="M5 20V11M12 20V4M19 20v-6"/></svg>',
+    "join":    '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 17l5-5-5-5M15 12H3"/><path d="M15 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/></svg>',
+    "columns": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15M15 4.5v15"/></svg>',
     "moon":    '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.2 14.6A8.6 8.6 0 1 1 9.4 3.8a7 7 0 0 0 10.8 10.8z"/></svg>',
 }
 
@@ -205,6 +211,29 @@ def icon(name: str, color: str = None, size: int = 18) -> QIcon:
 # returns None — used for Status / Prism Sync / Type columns.
 DOT_COLOR_ROLE = Qt.UserRole + 10
 
+# Roles of the call-out highlight and the circular row buttons (see models.py: row_actions()).
+CALLOUT_ROLE = Qt.UserRole + 12          # True while this row's session has an unanswered moderator call-out
+ACTIONS_ROLE = Qt.UserRole + 11          # list of {"id", "icon", "tip", "tone"} for the Actions cell
+
+
+def callout_tint() -> QColor:
+    c = QColor(AMBER)
+    c.setAlpha(62 if CURRENT_THEME == "dark" else 70)
+    return c
+
+
+def _paint_row_background(painter, option, index):
+    """Selection fill, plus - for a row whose session has an unanswered call-out - an amber tint across
+    the row and a bar on its left edge, so the row stands out in a long table."""
+    called = bool(index.data(CALLOUT_ROLE))
+    if called:
+        painter.fillRect(option.rect, callout_tint())
+    if option.state & QStyle.State_Selected:
+        painter.fillRect(option.rect, QColor(SURFACE_RAISED))
+    if called and index.column() == 0:
+        painter.fillRect(QRect(option.rect.x(), option.rect.y(), 4, option.rect.height()), QColor(AMBER))
+
+
 class TallyDotDelegate(QStyledItemDelegate):
     """Paints a small filled circle + label — the app's one signature
     visual motif, echoing an actual broadcast tally light.
@@ -219,8 +248,7 @@ class TallyDotDelegate(QStyledItemDelegate):
         text = index.data(Qt.DisplayRole) or ""
 
         painter.save()
-        if option.state & QStyle.State_Selected:
-            painter.fillRect(option.rect, QColor(SURFACE_RAISED))
+        _paint_row_background(painter, option, index)
 
         rect = option.rect
         x = rect.x() + 10
@@ -239,6 +267,120 @@ class TallyDotDelegate(QStyledItemDelegate):
         text_rect = QRectF(x, rect.y(), rect.right() - x, rect.height())
         painter.drawText(text_rect, int(Qt.AlignVCenter | Qt.AlignLeft), str(text))
         painter.restore()
+
+
+# ── Circular row buttons ─────────────────────────────────────────────────
+BTN_D = 24          # diameter of one circular button
+BTN_GAP = 6
+BTN_PAD = 8
+MAX_ROW_BUTTONS = 4
+ACTIONS_COL_WIDTH = BTN_PAD * 2 + MAX_ROW_BUTTONS * BTN_D + (MAX_ROW_BUTTONS - 1) * BTN_GAP
+
+
+def _tone_color(tone: str) -> str:
+    return {"primary": GREEN, "danger": RED, "warn": AMBER, "alert": AMBER}.get(tone, INK)
+
+
+def _line_strong_color() -> QColor:
+    """LINE_STRONG is stored as 'rgba(r,g,b,a)' for the stylesheet; QColor needs its parts."""
+    m = re.match(r"rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)", LINE_STRONG)
+    if not m:
+        return QColor(LINE_STRONG)
+    return QColor(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(float(m.group(4)) * 255))
+
+
+class ActionButtonsDelegate(QStyledItemDelegate):
+    """Paints a row's actions (launch / end / retry / poll / go-to-session) as small circles with an icon;
+    the old text label is the hover tooltip. Painted, not real widgets: one delegate serves every row, so a
+    refresh of 100 rows creates no widgets. A click on a circle emits action_clicked(row, action_id)."""
+
+    action_clicked = Signal(int, str)
+
+    def __init__(self, view):
+        super().__init__(view)
+        self._view = view
+        self._hover = None                 # viewport position of the mouse, or None
+        self._icons = {}
+        view.setMouseTracking(True)
+        view.viewport().setMouseTracking(True)
+        view.viewport().installEventFilter(self)
+
+    # -- geometry --------------------------------------------------------
+    @staticmethod
+    def button_rects(cell, count):
+        y = cell.y() + (cell.height() - BTN_D) // 2
+        return [QRect(cell.x() + BTN_PAD + i * (BTN_D + BTN_GAP), y, BTN_D, BTN_D) for i in range(count)]
+
+    def _hit(self, cell, actions, pos):
+        for rect, act in zip(self.button_rects(cell, len(actions)), actions):
+            if rect.contains(pos):
+                return act
+        return None
+
+    # -- painting ----------------------------------------------------------
+    def _pixmap(self, name, color):
+        key = (name, color)
+        if key not in self._icons:
+            self._icons[key] = icon(name, color, 14).pixmap(14, 14)
+        return self._icons[key]
+
+    def paint(self, painter, option, index):
+        painter.save()
+        _paint_row_background(painter, option, index)
+        actions = index.data(ACTIONS_ROLE) or []
+        painter.setRenderHint(QPainter.Antialiasing)
+        for rect, act in zip(self.button_rects(option.rect, len(actions)), actions):
+            tone = act.get("tone", "")
+            color = QColor(_tone_color(tone))
+            hovered = self._hover is not None and rect.contains(self._hover)
+            if tone == "alert":                                   # an unanswered call-out: a filled amber circle
+                fill, ink, edge = QColor(AMBER), QColor("#1A1C21" if CURRENT_THEME == "dark" else "#FFFFFF"), QColor(AMBER)
+                if hovered:
+                    fill = fill.lighter(115)
+            else:
+                fill = QColor(color)
+                fill.setAlpha(70 if hovered else 34)
+                ink, edge = color, _line_strong_color()
+            painter.setPen(QPen(edge, 1))
+            painter.setBrush(fill)
+            painter.drawEllipse(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5))
+            painter.drawPixmap(rect.x() + (BTN_D - 14) // 2, rect.y() + (BTN_D - 14) // 2, self._pixmap(act["icon"], ink.name()))
+        painter.restore()
+
+    # -- interaction -------------------------------------------------------
+    def editorEvent(self, event, model, option, index):
+        if event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            actions = index.data(ACTIONS_ROLE) or []
+            hit = self._hit(option.rect, actions, event.position().toPoint())
+            if hit is not None:
+                self.action_clicked.emit(index.row(), hit["id"])
+                return True
+        return False
+
+    def helpEvent(self, event, view, option, index):
+        if event.type() == QEvent.ToolTip:
+            actions = index.data(ACTIONS_ROLE) or []
+            hit = self._hit(option.rect, actions, event.pos())
+            if hit is not None:
+                QToolTip.showText(event.globalPos(), hit["tip"], view)
+                return True
+            QToolTip.hideText()
+            return True
+        return super().helpEvent(event, view, option, index)
+
+    def eventFilter(self, obj, event):
+        try:
+            if obj is self._view.viewport():
+                t = event.type()
+                if t == QEvent.MouseMove:
+                    self._hover = event.position().toPoint()
+                    obj.update()
+                elif t == QEvent.Leave:
+                    self._hover = None
+                    obj.update()
+        except RuntimeError:                 # the table is already being torn down (shutdown)
+            pass
+        return False
 
 
 # ── Stylesheet ───────────────────────────────────────────────────────────
@@ -386,6 +528,12 @@ QPlainTextEdit#LogText {{
 /* ── Generic ────────────────────────────────────────────────────────── */
 QPushButton#IconBtn {{ background: transparent; border: none; border-radius: 4px; padding: 4px; }}
 QPushButton#IconBtn:hover {{ background: {SURFACE_RAISED}; }}
+QPushButton#CircleBtn {{
+    background: transparent; border: 1px solid {LINE_STRONG}; border-radius: 14px; padding: 0;
+    min-width: 28px; max-width: 28px; min-height: 28px; max-height: 28px;
+}}
+QPushButton#CircleBtn:hover {{ background: {SURFACE_RAISED}; }}
+QPushButton#CircleBtn:checked {{ background: {SURFACE_RAISED}; border: 1px solid {RED}; }}
 
 QScrollBar:vertical {{ background: {SURFACE}; width: 10px; }}
 QScrollBar::handle:vertical {{ background: {LINE_STRONG}; border-radius: 5px; min-height: 24px; }}

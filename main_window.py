@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QKeySequence, QShortcut
 
 import theme
-from models import SessionModel, SessionTableModel, COL_INDEX
+from models import SessionModel, SessionTableModel, COL_INDEX, EXTRA_COLUMNS
 from engine import Engine, DEFAULT_POLL_NAME, AUTO_POLL_END_MINUTES, POLL_RETRY_AFTER_END_SECONDS
 from prism_data_pull import fetch_sessions_async
 from paths import resource_path
@@ -50,6 +50,7 @@ from datetime import date
 VALID_PRISM_TYPES = ("session", "workshop-session", "session-group-session")
 MAX_LOG_LINES = 500
 HEADER_STATE_KEY = "table/header_state_v1"   # column widths / order, restored at start (see _build_ui)
+EXTRA_COLS_KEY = "table/show_extra_columns"  # the toolbar columns button: show Start/End/Prism type/Session ID/Meeting code
 HEADER_COLS_KEY = "table/header_columns"     # column count it was saved with; a different count = ignore the saved state
 PRISM_PENDING_PREFIX = "prism-pending:"
 
@@ -941,24 +942,31 @@ class MainWindow(QMainWindow):
         self.table.horizontalHeader().setStretchLastSection(False)
         self.table.setSortingEnabled(False)
         self.table.setItemDelegate(theme.TallyDotDelegate(self.table))
+        # The row actions (launch / end / retry / poll / go to session) are circular icon buttons in ONE narrow
+        # column; the old text of each is its hover tooltip.
+        self.actions_delegate = theme.ActionButtonsDelegate(self.table)
+        self.actions_delegate.action_clicked.connect(self._on_row_action)
+        self.table.setItemDelegateForColumn(COL_INDEX["actions"], self.actions_delegate)
         self.table.clicked.connect(self._on_table_clicked)
         self.table.verticalHeader().setDefaultSectionSize(30)
-        for key, width in [("session_type", 70), ("program_name", 170),
-                            ("session_name", 210), ("moderator_name", 120),
-                            ("start_time", 130), ("end_time", 130), ("host_name", 150),
-                            ("cohosts", 180), ("participant_count", 100),
-                            ("launched_at", 100), ("status", 190),
-                            ("action", 130), ("retry", 90),
-                            ("poll_status", 140), ("poll_select", 190), ("poll_action", 130),
-                            ("prism_type", 150), ("prism_sync", 160),
-                            ("session_id", 160), ("meeting_code", 110)]:
+        for key, width in [("session_type", 60), ("program_name", 120),
+                            ("session_name", 190), ("moderator_name", 100),
+                            ("time", 104), ("host_name", 100),
+                            ("cohosts", 110), ("participant_count", 88),
+                            ("launched_at", 84), ("status", 150),
+                            ("actions", theme.ACTIONS_COL_WIDTH),
+                            ("poll_status", 100), ("poll_select", 130),
+                            ("prism_sync", 115),
+                            ("start_time", 130), ("end_time", 130),
+                            ("prism_type", 150), ("session_id", 160), ("meeting_code", 110)]:
             self.table.setColumnWidth(COL_INDEX[key], width)
         # Widths the user dragged to last time - only when the number of columns is the same as
-        # when they were saved, so a release that adds a column falls back to the defaults above.
+        # when they were saved, so a release that changes the columns falls back to the defaults above.
         saved_header = get_settings().value(HEADER_STATE_KEY)
         saved_cols = get_settings().value(HEADER_COLS_KEY)
         if saved_header is not None and str(saved_cols) == str(self.table_model.columnCount()):
             self.table.horizontalHeader().restoreState(saved_header)
+        self._apply_extra_columns(str(get_settings().value(EXTRA_COLS_KEY, "false")).lower() in ("true", "1"))
 
         # Empty state: an un-styled blank void under the headers gives a
         # first-time (or post-Clear-All) user zero indication of what to
@@ -981,6 +989,23 @@ class MainWindow(QMainWindow):
         root.addWidget(self._build_log_panel())
         self.setCentralWidget(central)
         self.setStyleSheet(theme.STYLESHEET)
+
+    def _apply_extra_columns(self, show: bool):
+        """Start/End time, Prism type, Session ID and Meeting code are detail columns: hidden unless the toolbar's
+        columns button is on, so the default table fits a normal screen."""
+        self._show_extra_columns = bool(show)
+        header = self.table.horizontalHeader()
+        for key in EXTRA_COLUMNS:
+            header.setSectionHidden(COL_INDEX[key], not show)
+        btn = getattr(self, "btn_columns", None)
+        if btn is not None and btn.isChecked() != show:
+            btn.blockSignals(True)
+            btn.setChecked(show)
+            btn.blockSignals(False)
+
+    def _on_toggle_extra_columns(self, checked: bool):
+        self._apply_extra_columns(checked)
+        get_settings().setValue(EXTRA_COLS_KEY, "true" if checked else "false")
 
     def _build_header(self):
         bar = QFrame()
@@ -1202,10 +1227,13 @@ class MainWindow(QMainWindow):
         alert = format_alert(label, sender, text, reason)
         self.log_event("📣 Call-out: " + alert, "info")      # "info" on purpose: warn lines are also posted to the room by the feed
         try:
+            self.table_model.set_fields(m.join_url, callout_pending=True, callout_sender=sender, callout_at=_time.time())
             if self._callout_alert is None:
                 from awareness_ui import CalloutAlertWindow
                 self._callout_alert = CalloutAlertWindow(self, _app_icon())
-            self._callout_alert.add_alert(alert)
+                self._callout_alert.jump_requested.connect(self._jump_to_session)
+                self._callout_alert.cleared_all.connect(self._clear_all_callouts)
+            self._callout_alert.add_alert(alert, m.join_url)
             self.notifier.show_now("Moderator call-out", alert[:230])
             QApplication.beep()
         except Exception as e:
@@ -1408,6 +1436,16 @@ class MainWindow(QMainWindow):
         self.btn_clear = tool_btn("trash", "Clear All", self._on_clear_all)
 
         lay.addStretch(1)
+
+        self.btn_columns = QPushButton(theme.icon("columns", theme.INK, 16), "")
+        self.btn_columns.setObjectName("CircleBtn")
+        self.btn_columns.setCheckable(True)
+        self.btn_columns.setCursor(Qt.PointingHandCursor)
+        self.btn_columns.setToolTip("Show / hide the detail columns (start and end time, Prism type, session ID, meeting code)")
+        self.btn_columns.setChecked(getattr(self, "_show_extra_columns", False))
+        self.btn_columns.toggled.connect(self._on_toggle_extra_columns)
+        lay.addWidget(self.btn_columns)
+        self._icon_buttons.append((self.btn_columns, "columns", lambda: theme.INK, 16))
 
         self.count_badge = QLabel("0 sessions")
         self.count_badge.setObjectName("CountBadge")
@@ -2044,22 +2082,24 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-    # ── Table clicks (Action / Retry columns) ───────────────────────
+    # ── Row actions (the circular buttons of the Actions column) ───────
     def _on_table_clicked(self, index: QModelIndex):
-        url = self.table_model.url_at_row(index.row())
-        if not url:
-            return
-        col = index.column()
-        m = self.table_model.get(url)
+        """Plain cell clicks need nothing since the buttons moved into the Actions delegate; kept as the one
+        place to add cell-click behaviour."""
+        return
+
+    def _on_row_action(self, row: int, action_id: str):
+        url = self.table_model.url_at_row(row)
+        m = self.table_model.get(url) if url else None
         if not m:
             return
 
-        if col == COL_INDEX["retry"]:
+        if action_id == "retry":
             if "RETRY" in (m.retry or ""):
                 self.engine.force_retry(url)
             return
 
-        if col == COL_INDEX["action"]:
+        if action_id == "action":
             action = m.action or ""
             if "Relaunch" in action:
                 asyncio.create_task(self._relaunch_session(url))   # window was closed by hand
@@ -2072,10 +2112,47 @@ class MainWindow(QMainWindow):
                 if m.is_zoom(): self.engine.join_zoom_guest(url)
             return
 
-        if col == COL_INDEX["poll_action"]:
+        if action_id == "poll":
             if "Launch Poll" in (m.poll_action or ""):
                 self.engine.launch_poll(url, m.selected_poll or None)
             return
+
+        if action_id == "jump":
+            self._jump_to_session(url)
+
+    # ── Moderator call-out: highlight + go to the session's window ─────
+    def _jump_to_session(self, url: str):
+        """Brings the session's browser window to the front and marks its call-out as seen."""
+        m = self.table_model.get(url)
+        if not m:
+            return
+        asyncio.create_task(self._focus_session_window(url))
+        self._acknowledge_callout(url)
+
+    async def _focus_session_window(self, url: str):
+        m = self.table_model.get(url)
+        name = (m.session_name if m else "") or "session"
+        try:
+            ok = await self.engine.focus_session(url)
+        except Exception as e:
+            self.log_event(f"Could not bring '{name}' to the front: {type(e).__name__}", "warn")
+            return
+        if not ok:
+            self.log_event(f"'{name}' has no open window to go to (it was closed or has not launched).", "warn")
+
+    def _acknowledge_callout(self, url: str):
+        """The moderator went to (or dismissed) this session: drop its highlight and its pop-up entries."""
+        m = self.table_model.get(url)
+        if m and m.callout_pending:
+            self.table_model.set_fields(url, callout_pending=False)
+        if self._callout_alert is not None:
+            self._callout_alert.remove_session(url)
+
+    def _clear_all_callouts(self):
+        """The pop-up's "Clear all": every session's highlight goes."""
+        for m in self.table_model.all_models():
+            if m.callout_pending:
+                self.table_model.set_fields(m.join_url, callout_pending=False)
 
 
 def _escape(s: str) -> str:
