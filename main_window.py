@@ -473,6 +473,7 @@ class GSheetsSyncDialog(QDialog):
         self.client = GSheetsAPIClient(apps_script_url)
         self.fetched_sessions: list[dict] = []
         self._calls: list[_SheetsCall] = []
+        self._refetch_after_refresh = False      # a Refresh with sessions on screen re-fetches them once the list is back
 
         self.setWindowTitle("Sync from Google Sheets")
         self.setWindowIcon(_app_icon())
@@ -515,7 +516,17 @@ class GSheetsSyncDialog(QDialog):
         self.fetch_btn.setCursor(Qt.PointingHandCursor)
         self.fetch_btn.clicked.connect(self._on_fetch)
         controls.addWidget(self.fetch_btn)
-        
+
+        # The sheet answers from a copy it refreshes every hour; this asks it to re-read right now
+        # (a last-minute change in the sheet shows up without waiting for the next hourly refresh).
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.setObjectName("ToolBtn")
+        self.refresh_btn.setCursor(Qt.PointingHandCursor)
+        self.refresh_btn.setToolTip("Re-read the Google Sheet now. The list is normally refreshed every hour, so use this "
+                                    "after a last-minute change in the sheet.")
+        self.refresh_btn.clicked.connect(self._on_refresh)
+        controls.addWidget(self.refresh_btn)
+
         controls.addStretch()
         layout.addLayout(controls)
         
@@ -561,16 +572,25 @@ class GSheetsSyncDialog(QDialog):
         
         layout.addLayout(btn_row)
     
-    def _load_moderators(self):
-        """Fetch moderator list for today asynchronously."""
+    def _load_moderators(self, fresh: bool = False):
+        """Fetch the moderator list for the chosen date asynchronously (today when the dialog opens).
+        fresh=True makes the sheet re-read its data first (the Refresh button)."""
+        target = self.date_edit.date().toPython()
         self.fetch_btn.setEnabled(False)
+        self.refresh_btn.setEnabled(False)
         self.fetch_btn.setText("Loading moderators...")
-        self.status_label.setText("Fetching moderator list...")
-        
-        call = _SheetsCall(lambda: self.client.fetch_moderators(date.today()))
+        self.status_label.setText("Re-reading the sheet..." if fresh else "Fetching moderator list...")
+
+        call = _SheetsCall(lambda: self.client.fetch_moderators(target, fresh=fresh))
         call.ok.connect(self._on_moderators_loaded)
         call.failed.connect(self._on_moderators_error)
         self._start_call(call)
+
+    def _on_refresh(self):
+        """Re-read the sheet now: reload the moderator list and, when sessions are already on screen,
+        fetch them again so the preview shows the sheet as it is at this moment."""
+        self._refetch_after_refresh = bool(self.fetched_sessions) and bool(self.moderator_combo.currentText().strip())
+        self._load_moderators(fresh=True)
 
     def _start_call(self, call: "_SheetsCall"):
         self._calls.append(call)
@@ -589,15 +609,26 @@ class GSheetsSyncDialog(QDialog):
 
     @Slot(object)
     def _on_moderators_loaded(self, mods: list):
+        keep = self.moderator_combo.currentText().strip()      # a Refresh must not lose the chosen / typed name
         self.moderator_combo.clear()
         self.moderator_combo.addItems(mods)
+        if keep:
+            self.moderator_combo.setCurrentText(keep)
         self.fetch_btn.setEnabled(True)
+        self.refresh_btn.setEnabled(True)
         self.fetch_btn.setText("Fetch Sessions")
-        self.status_label.setText(f"Found {len(mods)} moderators for today")
-    
+        target = self.date_edit.date().toPython()
+        when = "today" if target == date.today() else str(target)
+        self.status_label.setText(f"Found {len(mods)} moderators for {when}")
+        if self._refetch_after_refresh:
+            self._refetch_after_refresh = False
+            self._on_fetch()
+
     @Slot(str, str)
     def _on_moderators_error(self, code: str, error: str):
+        self._refetch_after_refresh = False
         self.fetch_btn.setEnabled(True)
+        self.refresh_btn.setEnabled(True)
         self.fetch_btn.setText("Fetch Sessions")
         self.status_label.setText(f"Error loading moderators: {error}")
         # Allow manual entry anyway
@@ -611,6 +642,7 @@ class GSheetsSyncDialog(QDialog):
         target_date = self.date_edit.date().toPython()
         
         self.fetch_btn.setEnabled(False)
+        self.refresh_btn.setEnabled(False)
         self.fetch_btn.setText("Fetching...")
         self.progress.setVisible(True)
         self.status_label.setText(f"Fetching sessions for {moderator} on {target_date}...")
@@ -627,6 +659,7 @@ class GSheetsSyncDialog(QDialog):
         self.preview_model.set_sessions(sessions)
         self.progress.setVisible(False)
         self.fetch_btn.setEnabled(True)
+        self.refresh_btn.setEnabled(True)
         self.fetch_btn.setText("Fetch Sessions")
         self.load_btn.setEnabled(len(sessions) > 0)
         self.status_label.setText(f"Loaded {len(sessions)} sessions — review and click Load Sessions")
@@ -635,9 +668,10 @@ class GSheetsSyncDialog(QDialog):
     def _on_fetch_error(self, code: str, message: str):
         self.progress.setVisible(False)
         self.fetch_btn.setEnabled(True)
+        self.refresh_btn.setEnabled(True)
         self.fetch_btn.setText("Fetch Sessions")
         self.load_btn.setEnabled(False)
-        
+
         if code == "NO_SESSIONS":
             self.status_label.setText(message)
             notify(self, "No Sessions", message)
