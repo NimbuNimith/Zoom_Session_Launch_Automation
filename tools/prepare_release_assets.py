@@ -11,12 +11,16 @@ the exe / installer. It
      project folder), and
   3. builds chromium-<rev>-win64.zip — the file the app downloads if the
      browser is ever missing — and pins its SHA-256 into browser_setup.py.
+     ONLY when that revision has no pin yet. Zipping is not reproducible (every
+     run gives a different hash), so once a revision is pinned and published the
+     existing pin is kept and no new zip is made; re-pinning would make the
+     published zip fail the app's checksum. Use --repin to force it.
 
 Then publish the zip once as a GitHub Release asset on the tag
 chromium-<rev> (the command is printed at the end). It is a separate tag
 from the app releases, so it never becomes "latest".
 
-Usage:   python tools/prepare_release_assets.py [--out DIR]
+Usage:   python tools/prepare_release_assets.py [--out DIR] [--repin]
 """
 
 import argparse
@@ -30,7 +34,7 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
-from browser_setup import required_revision, REPO   # noqa: E402
+from browser_setup import required_revision, REPO, CHROMIUM_ZIP_SHA256   # noqa: E402
 
 
 def find_chrome_dir(rev: str) -> Path:
@@ -81,6 +85,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=default_out,
                     help=f"where to put the zip (default: {default_out})")
+    ap.add_argument("--repin", action="store_true",
+                    help="build a new zip and overwrite the pin even if this revision is already pinned "
+                         "(then you must publish that new zip to the chromium-<rev> release)")
     args = ap.parse_args()
 
     rev = required_revision()
@@ -92,6 +99,14 @@ def main():
         f'#define ChromiumRev "{rev}"\n'
         f'#define ChromiumSrcDir "{chrome_dir}"\n', encoding="utf-8")
     print(f"Wrote {inc}")
+
+    existing = CHROMIUM_ZIP_SHA256.get(rev)
+    if existing and not args.repin:
+        print(f"\nChromium {rev} is already pinned in browser_setup.py ({existing[:12]}...).\n"
+              f"Keeping the pin and NOT building a new zip: zips are not reproducible, so a new one "
+              f"would not match the copy already published on the chromium-{rev} release.\n"
+              f"(Use --repin only if you really are replacing that published zip.)")
+        return
 
     zip_path = args.out / f"chromium-{rev}-win64.zip"
     build_zip(chrome_dir, zip_path)
