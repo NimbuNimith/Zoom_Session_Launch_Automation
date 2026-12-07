@@ -39,6 +39,7 @@ _AT_UPGRAD = re.compile(r"@\s*upgrad\b", re.IGNORECASE)       # "@upgrad ..." ta
 
 SNIPPET_LENGTH = 160
 SEEN_LIMIT = 2000               # remembered message hashes per session
+BASELINE_READS = 2              # panel reads that only record what is already there (see new_messages)
 FLOOD_WINDOW = 60.0             # seconds
 FLOOD_MAX_ALERTS = 6            # call-outs per session per window; the rest are counted, not shown
 
@@ -97,7 +98,8 @@ class ChatWatchState:
 
     def __init__(self, clock=time.monotonic):
         self._clock = clock
-        self.baselined = False          # True after the first successful read of the panel
+        self.baselined = False          # True after the first BASELINE_READS successful reads of the panel
+        self.baseline_reads = 0
         self.seen = {}                  # hash -> True (insertion ordered; capped)
         self.me_names = []              # the launch account's display name(s), once Zoom shows them
         self.me_tries = 0
@@ -114,16 +116,24 @@ class ChatWatchState:
     # ── new messages ─────────────────────────────────────────────────
     def new_messages(self, messages):
         """messages: [{'sender', 'text'}] in panel order. Returns only the ones not seen before, as
-        [(sender, text)]. The first call is the baseline: everything on screen is marked seen and nothing
-        is returned (history is not a call-out)."""
+        [(sender, text)]. The first BASELINE_READS calls are the baseline: everything on screen is marked seen
+        and nothing is returned (history is not a call-out). Two reads, not one, because Zoom fills a freshly
+        opened chat with its history a moment AFTER the panel appears (seen live: 0 rows, then the 4 earlier
+        messages ~2 s later) - a single read could baseline an empty list and then report all that history
+        as new call-outs."""
         counts = {}
         fresh = []
         for m in messages:
             sender, text = m.get("sender", "") or "", m.get("text", "") or ""
-            key = (sender, text)
-            k = counts.get(key, 0)
-            counts[key] = k + 1
-            h = _hash(sender, text, k)
+            mid = m.get("id", "") or ""
+            if mid:
+                # Zoom's own unique id for the message: stays the same however the visible window of rows shifts
+                h = hashlib.sha1(("id\x1f" + mid).encode("utf-8", "replace")).hexdigest()[:16]
+            else:
+                key = (sender, text)
+                k = counts.get(key, 0)
+                counts[key] = k + 1
+                h = _hash(sender, text, k)
             if h in self.seen:
                 continue
             self.seen[h] = True
@@ -131,7 +141,9 @@ class ChatWatchState:
         while len(self.seen) > SEEN_LIMIT:
             self.seen.pop(next(iter(self.seen)))
         if not self.baselined:
-            self.baselined = True
+            self.baseline_reads += 1
+            if self.baseline_reads >= BASELINE_READS:
+                self.baselined = True
             return []
         return fresh
 
@@ -162,6 +174,26 @@ def format_chat_line(session_label: str, sender: str, text: str, reason: str) ->
     return "📣 CALL-OUT — " + format_alert(session_label, sender, text, reason)
 
 
+# ── Keep the chat scrolled to its newest message ─────────────────────────
+# Zoom's chat list only draws the rows that are in view. When the list is scrolled up (a person scrolled, or a
+# window too short to show it all), a message that arrives below the visible part is NOT in the page, so a
+# read cannot see it until someone scrolls down (found in the first live test). Before every read this scrolls
+# the chat list's scrolling element to its end. Returns True if it moved anything. It only ever touches the
+# chat list's own scroll position.
+SCROLL_CHAT_JS = r"""
+() => {
+  const list = document.querySelector('.chat-container__chat-list');
+  if (!list) return false;
+  let moved = false;
+  for (const e of [list, ...list.querySelectorAll('*')]) {
+    if (!/(auto|scroll)/.test(getComputedStyle(e).overflowY)) continue;
+    if (e.scrollHeight <= e.clientHeight + 4) continue;
+    if (e.scrollTop + e.clientHeight < e.scrollHeight - 4) { e.scrollTop = e.scrollHeight; moved = true; }
+  }
+  return moved;
+}
+"""
+
 # ── The script that runs INSIDE the Zoom meeting page ────────────────────
 # Returns {panel: bool, messages: [{sender, text}], me: [names], stats: {...}, outline: str|None}.
 #
@@ -181,24 +213,68 @@ PAGE_READ_JS = r"""
                      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
   const cls = e => (e.getAttribute && (e.getAttribute('class') || '')) || '';
   const all = Array.from(document.querySelectorAll('*'));
-  // own display name: participants rows / tiles label the account "Name (Me)" or "Name (Host, me)"
+  // own display name: Zoom's participants row keeps the name and "(Host, me)" in two separate elements
+  // (checked on a live web-client meeting, Dec 2026), so read them from the row, then fall back to text lines.
   const me = [];
+  const addMe = n => { n = (n || '').trim(); if (n && !me.includes(n) && me.length < 3) me.push(n); };
+  for (const sec of document.querySelectorAll('.participants-item__name-section')) {
+    const lab = sec.querySelector('.participants-item__name-label');
+    if (lab && /\bme\)/i.test(lab.textContent || '')) {
+      const nm = sec.querySelector('.participants-item__display-name');
+      if (nm) addMe(nm.textContent);
+    }
+  }
+  for (const el of document.querySelectorAll('[id^="participants-list-"][aria-label]')) {
+    const m = (el.getAttribute('aria-label') || '').match(/^(.{1,80}?)\s*\((?:[^)]*,\s*)?me\)/i);
+    if (m) addMe(m[1]);
+  }
   for (const line of (document.body.innerText || '').split('\n')) {
     const t = line.trim();
     const m = t.match(/^(.{1,80}?)\s*\((?:[^)]*,\s*)?me\)$/i);
-    if (m && m[1] && !me.includes(m[1].trim())) me.push(m[1].trim());
+    if (m && m[1]) addMe(m[1]);
     if (me.length >= 3) break;
   }
-  // is a chat message box on screen?
+  const messages = [];
+  let layer = 'classes';
+  // layer 0 'zoom-dom': Zoom's own chat markup. The chat is either DOCKED on the right (wide windows) or a
+  // FLOATING window (narrow ones); both hold a .chat-container with a .chat-container__chat-list inside.
+  // Every message row carries aria-label "<sender> to <everyone|name>, <time>, <text>", so the sender is
+  // known even for the 2nd, 3rd... message of one person (which have no name header of their own).
+  const zRoot = Array.from(document.querySelectorAll('.chat-container')).find(vis) || null;
+  const zList = zRoot ? zRoot.querySelector('.chat-container__chat-list') : null;
+  let zoomDom = false;
+  let mode = '';
+  if (zList) {
+    zoomDom = true;
+    layer = 'zoom-dom';
+    mode = zRoot.closest('.common-window') ? 'floating' : 'docked';
+    const ariaRe = /^(.+?) to (.+?), (\d{1,2}:\d{2}(?:\s?[AP]M)?), ([\s\S]*)$/i;
+    let cur = '';
+    for (const item of zList.querySelectorAll('.chat-item-container')) {
+      const hdr = item.querySelector('.chat-item__sender');
+      if (hdr) cur = ((hdr.getAttribute('title') || hdr.textContent || '').trim()) || cur;
+      for (const row of item.querySelectorAll('.new-chat-message__container')) {
+        const aria = row.getAttribute('aria-label') || '';
+        const pa = aria.match(ariaRe);
+        const tb = row.querySelector('.new-chat-message__text-content') || row;
+        const ed = tb.querySelector('[class*="_rtfEditor"]') || tb;
+        let text = (ed.innerText || ed.textContent || '').trim();
+        if (!text && pa) text = pa[4].trim();
+        const sender = (cur && aria.startsWith(cur + ' to ')) ? cur : ((pa && pa[1].trim()) || cur);
+        // Zoom gives every message text box a unique id ("5-{guid}"): a stable key even when the list only
+        // draws the rows in view and the rows around it change.
+        if (text) messages.push({sender, text, id: ((tb.id || '').match(/\{[0-9a-f-]{36}\}/i) || [''])[0]});
+      }
+    }
+  }
+  // is a chat message box on screen? (older / unknown markup)
   const boxes = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"], input[type="text"]'))
     .filter(e => vis(e) && /message|chat/i.test((e.getAttribute('placeholder') || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('data-placeholder') || '') + ' ' + cls(e)));
-  const panelOpen = boxes.length > 0;
+  const panelOpen = zoomDom || boxes.length > 0;
   const senderRe = /(^|[\s_-])(sender|chat-item__sender|user-name|username)([\s_-]|$)/i;
   const textRe = /chat-message__text-content|chat-message__text-box|message-text|chat-msg-text|message__content|chat-item__text/i;
-  const messages = [];
   let sender = '';
-  let layer = 'classes';
-  for (const e of all) {
+  if (!zoomDom) for (const e of all) {
     const c = cls(e);
     if (!c) continue;
     if (/chat/i.test(c) && senderRe.test(c) && e.children.length === 0 && vis(e)) {
@@ -210,15 +286,15 @@ PAGE_READ_JS = r"""
       if (text) messages.push({sender, text});
     }
   }
-  let panelRoot = null;
-  if (boxes.length) {
+  let panelRoot = zoomDom ? zRoot : null;
+  if (!panelRoot && boxes.length) {
     let p = boxes[0];
     for (let i = 0; i < 8 && p.parentElement; i++) {
       p = p.parentElement;
       if (/chat/i.test(cls(p)) || /chat/i.test(p.getAttribute('aria-label') || '')) { panelRoot = p; if (i > 1) break; }
     }
   }
-  if (!messages.length && panelOpen) {
+  if (!zoomDom && !messages.length && panelOpen) {
     layer = 'panel-lines';
     const root = panelRoot || document.body;
     const lines = (root.innerText || '').split('\n').map(s => s.trim()).filter(s => s.length > 0);
@@ -238,6 +314,6 @@ PAGE_READ_JS = r"""
     walk(panelRoot || boxes[0] || document.body, 0);
     outline = out.join('\n');
   }
-  return {panel: panelOpen, messages, me, stats: {layer, nodes: all.length, boxes: boxes.length, found: messages.length}, outline};
+  return {panel: panelOpen, messages, me, stats: {layer, mode, nodes: all.length, boxes: boxes.length, found: messages.length}, outline};
 }
 """
