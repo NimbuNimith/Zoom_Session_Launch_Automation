@@ -1,15 +1,15 @@
 {
-  "version": "2.9.2",
+  "version": "3.0.4",
   "runtime_id": "5d9f12a5a48572aebb564e0b8c61355e",
-  "notes": "2.9.2: if Cloudflare blocks the PC when it asks Prism for a session link or to mark it started, the app now asks through the Google script instead; includes 2.9.1",
+  "notes": "3.0.4: moderator call-out alerts - when someone says 'moderator' or tags the launch account in a live session's chat, you get an always-on-top pop-up and a message in the shared Google Chat room (and in your own personal room if you link one); the chat reader now works wherever Zoom puts the Chat button and however the chat is laid out; if Cloudflare blocks the PC when it asks Prism for a session link or to mark it started, the app asks through the Google script instead; includes 2.9.2",
   "exe": {
-    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v2.9.2/Zoom_Ai_latest.exe",
-    "sha256": "f35239f9b93f4637ea113125c721ec9daf179b44f4746fe3a94b9832e0fdc65e",
-    "size": 12311042
+    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v3.0.4/Zoom_Ai_latest.exe",
+    "sha256": "46f6aa98323e378459f9c8ddb7501b72d221e74adfbdc6d91d3e0dfd422ea9ef",
+    "size": 12340522
   },
   "pack": {
-    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v2.9.2/CommandCenter_Pack_v2.9.2.zip",
-    "sha256": "36f0d591bd5577ba63e7b1075bf806870291bf8868105ef7d824543b28d83d9c",
-    "size": 96468025
+    "url": "https://github.com/NimbuNimith/Zoom_Session_Launch_Automation/releases/download/v3.0.4/CommandCenter_Pack_v3.0.4.zip",
+    "sha256": "ac57108cdf742874b4b8090a5b5f4972d9ae992db2e647fc2ade4e31114ca082",
+    "size": 96497832
   }
 }
