@@ -45,14 +45,16 @@ class GSheetsAPIClient:
             'Accept': 'application/json'
         })
     
-    def fetch_sessions(self, moderator: str, target_date: Optional[date] = None) -> List[Dict[str, Any]]:
+    def fetch_sessions(self, moderator: str, target_date: Optional[date] = None, fresh: bool = False) -> List[Dict[str, Any]]:
         """
         Fetch sessions for a moderator on a specific date.
-        
+
         Args:
             moderator: Exact moderator name as appears in Combined!Moderator column
             target_date: Date to fetch (defaults to today)
-            
+            fresh: ask the sheet to re-read its data now instead of answering from the copy it
+                   refreshes every hour (older script versions ignore this)
+
         Returns:
             List of session dicts with exact CSV_FORMAT.md column keys
             
@@ -66,7 +68,9 @@ class GSheetsAPIClient:
             'moderator': moderator,
             'date': target_date.isoformat()  # YYYY-MM-DD
         }
-        
+        if fresh:
+            params['fresh'] = '1'
+
         try:
             resp = self.session.get(self.base_url, params=params, timeout=self.timeout)
         except requests.Timeout:
@@ -112,14 +116,15 @@ class GSheetsAPIClient:
         
         return validated
     
-    def fetch_moderators(self, target_date: Optional[date] = None) -> List[str]:
+    def fetch_moderators(self, target_date: Optional[date] = None, fresh: bool = False) -> List[str]:
         """
         Fetch list of moderators who have sessions on a given date.
         Used to populate the moderator dropdown in the sync dialog.
-        
+
         Args:
             target_date: Date to check (defaults to today)
-            
+            fresh: ask the sheet to re-read its data now (see fetch_sessions)
+
         Returns:
             Sorted list of moderator names (non-empty, deduplicated)
         """
@@ -130,7 +135,9 @@ class GSheetsAPIClient:
             'action': 'moderators',
             'date': target_date.isoformat()
         }
-        
+        if fresh:
+            params['fresh'] = '1'
+
         try:
             resp = self.session.get(self.base_url, params=params, timeout=self.timeout)
         except requests.RequestException as e:
